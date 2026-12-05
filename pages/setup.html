@@ -1,0 +1,67 @@
+{{define "error"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zoom</title>
+<link rel="stylesheet" href="{{prefix}}/static/style.css">
+</head>
+<body>
+<main>
+{{if eq .Status 404}}<h1>Not found</h1>
+<p>This page isn't available to you.</p>
+{{else}}<h1>That didn't work</h1>
+<p class="problem">{{index .Body "message"}}</p>
+<p><a href="javascript:history.back()">Go back</a></p>
+{{end}}
+</main>
+</body>
+</html>
+{{end}}
+
+{{define "setup"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+<link rel="stylesheet" href="{{prefix}}/static/style.css">
+</head>
+<body>
+<main>
+<h1>{{.Title}}</h1>
+{{if .Message}}<p class="note">{{.Message}}</p>{{end}}
+
+<section>
+<h2>Server-to-Server OAuth scopes</h2>
+<p class="note">Grant exactly these scopes on the Zoom app. Nothing more.</p>
+<ul>
+{{range .Data.Scopes}}<li><code>{{.}}</code></li>{{end}}
+</ul>
+</section>
+
+<section>
+<h2>Inbound webhook</h2>
+<p class="note">{{.Data.WebhookURL}}</p>
+</section>
+
+<section>
+<h2>Credentials</h2>
+<form method="post" action="{{prefix}}/api/settings">
+<input type="hidden" name="context" value="{{.Context}}">
+<input type="hidden" name="_return" value="/setup">
+<label>Zoom account id <input name="zoom_account_id" value="{{index .Data.Settings "zoom_account_id"}}" autocomplete="off"></label>
+<label>Zoom client id <input name="zoom_client_id" value="{{index .Data.Settings "zoom_client_id"}}" autocomplete="off"></label>
+<label>Zoom client secret <input type="password" name="zoom_client_secret" autocomplete="new-password"></label>
+{{if .Data.HasSecret}}<p class="note">A client secret is saved. Leave blank to keep it.</p>{{end}}
+<label>Zoom webhook secret token <input type="password" name="zoom_webhook_secret" autocomplete="new-password"></label>
+{{if .Data.HasWebhook}}<p class="note">A webhook secret is saved. Leave blank to keep it.</p>{{end}}
+<label>Inbox retry interval in seconds <input type="number" min="1" step="1" name="inbox_retry_seconds" value="{{index .Data.Settings "inbox_retry_seconds"}}"></label>
+<label>Voicemail transcript retry interval in seconds <input type="number" min="1" step="1" name="transcript_retry_seconds" value="{{index .Data.Settings "transcript_retry_seconds"}}"></label>
+<button type="submit">Save settings</button>
+</form>
+</section>
+</main>
+</body>
+</html>
+{{end}}

@@ -1,0 +1,118 @@
+# Zoom: connects Zoom Phone and Zoom Meetings to the phone module (docs/SPEC.md §10).
+id: phone-zoom
+name: Zoom
+version: "1.0.0"
+author: Chariton Media
+homepage: https://github.com/CharitonMedia/togavsu-phone-zoom
+license: Same as Togavsu
+price: Free
+container:
+  image: ghcr.io/charitonmedia/togavsu-phone-zoom
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  port: 8080
+  events: /events
+permissions:
+  - scope: contracts:provide
+    reason: Provide phone.provider.v1 and meetings.provider.v1 to the phone module.
+  - scope: settings:read
+    reason: Read the Zoom account id, client id, secrets and inbox/transcript retry intervals.
+  - scope: module_settings:write
+    reason: Save this module’s Zoom credentials and retry intervals with an admin viewer.
+  - scope: events:read
+    reason: Hear core lifecycle events the module may need to react to.
+inbound_webhooks:
+  - id: zoom
+    path: /hooks/zoom
+provides:
+  - contract: phone.provider.v1
+    many: true
+    operations:
+      - name: artifact
+        path: /contracts/phone/artifact
+      - name: transcript
+        path: /contracts/phone/transcript
+      - name: softphone
+        path: /contracts/phone/softphone
+      - name: place_call
+        path: /contracts/phone/place_call
+      - name: staff_mapping
+        path: /contracts/phone/staff_mapping
+      - name: backfill
+        path: /contracts/phone/backfill
+  - contract: meetings.provider.v1
+    many: true
+    operations:
+      - name: artifact
+        path: /contracts/meetings/artifact
+      - name: transcript
+        path: /contracts/meetings/transcript
+      - name: summary
+        path: /contracts/meetings/summary
+      - name: create_meeting_link
+        path: /contracts/meetings/create_meeting_link
+      - name: staff_mapping
+        path: /contracts/meetings/staff_mapping
+tabs:
+  - id: setup
+    title: Zoom setup
+    placement: home
+    path: /setup
+sidebar:
+  - id: zoom-setup
+    title: Zoom
+    path: /setup
+    section: communications
+    icon: message
+    order: 320
+help:
+  heading: Zoom
+  pages:
+    - id: overview
+      title: Zoom Phone and Meetings
+      keywords: [zoom, phone, meeting, softphone, webhook]
+      covers: [/modules/phone-zoom/tabs/setup]
+      body: |
+        Connects Zoom Phone and Zoom Meetings to the phone module through phone.provider.v1 and meetings.provider.v1.
+
+        **Where it is:** sidebar, Communications, **Zoom**. The setup tab lists the required scopes and inbound webhook guidance. Enter the Server-to-Server OAuth account id, client id and secret, webhook secret token, and retry intervals in the setup form. Only administrators can save these settings; secret fields stay blank and blank submissions preserve existing secrets.
+
+        Paste the inbound webhook URL shown on the setup tab into the Zoom app. Every screen action is also a JSON endpoint under `/m/phone-zoom/api/`, described at `/m/phone-zoom/api/openapi.json`. GET `/m/phone-zoom/api/setup` shows masked settings; GET `/m/phone-zoom/api/scopes` lists scopes; GET `/m/phone-zoom/api/softphone` returns the descriptor. POST `/m/phone-zoom/api/settings` saves settings through the core’s own-settings endpoint with the admin viewer context. Form saves return to setup; failures render an error page. Retry settings inbox_retry_seconds (default 30) and transcript_retry_seconds (default 60) are positive whole seconds.
+    - id: softphone
+      title: Softphone
+      keywords: [softphone, smart embed, dial]
+      covers: [/modules/phone-zoom/tabs/setup]
+      body: |
+        The softphone descriptor pins the embed origin to Zoom's Smart Embed host. Messages from any other origin are ignored. Place call goes through Smart Embed's make-call message; Zoom has no server-side callout.
+    - id: agents
+      title: Agent endpoints
+      keywords: [api, agent, openapi]
+      covers: [/modules/phone-zoom/tabs/setup]
+      body: |
+        Every setup action has a JSON endpoint under `/m/phone-zoom/api/`. See `/m/phone-zoom/api/openapi.json`.
+settings:
+  - key: zoom_account_id
+    label: Zoom account id
+    type: string
+    default: ""
+  - key: zoom_client_id
+    label: Zoom client id
+    type: string
+    default: ""
+  - key: zoom_client_secret
+    label: Zoom client secret
+    type: string
+    secret: true
+    default: ""
+  - key: zoom_webhook_secret
+    label: Zoom webhook secret token
+    type: string
+    secret: true
+    default: ""
+  - key: inbox_retry_seconds
+    label: Inbox retry interval in seconds
+    type: int
+    default: "30"
+  - key: transcript_retry_seconds
+    label: Voicemail transcript retry interval in seconds
+    type: int
+    default: "60"

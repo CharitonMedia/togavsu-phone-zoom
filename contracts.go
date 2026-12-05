@@ -1,0 +1,482 @@
+package phonezoom
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"github.com/google/uuid"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/CharitonMedia/togavsu-phone-zoom/internal/zoom"
+	"github.com/CharitonMedia/togavsu/pkg/modulekit"
+)
+
+type contractEnvelope struct {
+	RequestID string          `json:"request_id"`
+	Input     json.RawMessage `json:"input"`
+}
+
+func (s *Server) readContract(w http.ResponseWriter, r *http.Request) (contractEnvelope, []byte, bool) {
+	raw, err := readBounded(r.Body, int64(maxBodyBytes))
+	if err != nil {
+		writeJSON(w, httpOK, contractErr("invalid_input", "unreadable body"))
+		return contractEnvelope{}, nil, false
+	}
+	if err := modulekit.VerifyWebhookHeaders(s.c.WebhookSecret, r.Header, raw, s.now(), webhookSkew); err != nil {
+		writeJSON(w, httpUnauthorized, map[string]string{"code": "bad_signature", "message": "the contract signature does not verify"})
+		return contractEnvelope{}, nil, false
+	}
+	var env contractEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		writeJSON(w, httpOK, contractErr("invalid_input", "the request is not readable"))
+		return contractEnvelope{}, nil, false
+	}
+	return env, raw, true
+}
+
+func contractOK(result any) map[string]any {
+	return map[string]any{"ok": true, "result": result}
+}
+
+func contractErr(code, message string) map[string]any {
+	return map[string]any{"ok": false, "error": map[string]string{"code": code, "message": message}}
+}
+
+// operationError carries only shared contract codes and staff-safe messages.
+type operationError struct{ Code, Message string }
+
+func (e *operationError) Error() string { return e.Message }
+
+func (s *Server) contractResult(result any, err error) map[string]any {
+	if err == nil {
+		return contractOK(result)
+	}
+	var ie *inputErr
+	var oe *operationError
+	var ze *zoomAPIError
+	switch {
+	case errors.As(err, &ie):
+		return contractErr("invalid_input", ie.Error())
+	case errors.As(err, &oe):
+		return contractErr(oe.Code, oe.Message)
+	case errors.As(err, &ze) && ze.Status == httpNotFound:
+		return contractErr("not_found", "Zoom could not find this item.")
+	default:
+		s.c.Log.Printf("phone-zoom: operation failed: %v", err)
+		return contractErr("unavailable", "Zoom is unavailable. Please try again.")
+	}
+}
+
+// Only side effects are retained. A transaction claims the key before running;
+// concurrent inserts wait for its result rather than repeating the side effect.
+func (s *Server) withIdempotency(ctx context.Context, operation string, env contractEnvelope, run func() (any, error)) map[string]any {
+	if operation != "meetings/create_meeting_link" && operation != "phone/backfill" {
+		result, err := run()
+		return s.contractResult(result, err)
+	}
+	if _, err := uuid.Parse(env.RequestID); err != nil {
+		return contractErr("invalid_input", "request_id must be a UUID")
+	}
+	if s.c.DB == nil {
+		return contractErr("unavailable", "The module database is unavailable.")
+	}
+	if _, err := s.c.DB.ExecContext(ctx, `DELETE FROM contract_request_ids WHERE created_at < $1`, s.now().Add(-time.Duration(contractRequestRetentionDays)*hoursPerDay)); err != nil {
+		return s.contractResult(nil, err)
+	}
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return s.contractResult(nil, err)
+	}
+	defer tx.Rollback()
+	claim, err := tx.ExecContext(ctx, `INSERT INTO contract_request_ids(request_id,operation,result,created_at) VALUES($1,$2,NULL,$3) ON CONFLICT(request_id) DO NOTHING`, env.RequestID, operation, s.now())
+	if err != nil {
+		return s.contractResult(nil, err)
+	}
+	n, err := claim.RowsAffected()
+	if err != nil {
+		return s.contractResult(nil, err)
+	}
+	if n == int64(zero) {
+		var stored []byte
+		var previous string
+		if err := tx.QueryRowContext(ctx, `SELECT operation,result FROM contract_request_ids WHERE request_id=$1`, env.RequestID).Scan(&previous, &stored); err != nil {
+			return s.contractResult(nil, err)
+		}
+		if previous != operation {
+			return contractErr("invalid_input", "request_id was used for another operation")
+		}
+		var out map[string]any
+		if err := json.Unmarshal(stored, &out); err != nil {
+			return s.contractResult(nil, err)
+		}
+		return out
+	}
+	result, err := run()
+	out := s.contractResult(result, err)
+	if err != nil {
+		return out
+	} // Roll back the claim; unavailable is always retryable.
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return s.contractResult(nil, err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE contract_request_ids SET result=$2::jsonb WHERE request_id=$1`, env.RequestID, string(raw)); err != nil {
+		return s.contractResult(nil, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return s.contractResult(nil, err)
+	}
+	return out
+}
+
+func (s *Server) contractPhoneArtifact(w http.ResponseWriter, r *http.Request) {
+	s.contractArtifact(w, r, "phone/artifact")
+}
+func (s *Server) contractMeetingsArtifact(w http.ResponseWriter, r *http.Request) {
+	s.contractArtifact(w, r, "meetings/artifact")
+}
+
+func (s *Server) contractArtifact(w http.ResponseWriter, r *http.Request, op string) {
+	env, _, ok := s.readContract(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, httpOK, s.withIdempotency(r.Context(), op, env, func() (any, error) {
+		var in struct {
+			Ref string `json:"ref"`
+		}
+		if err := json.Unmarshal(env.Input, &in); err != nil || in.Ref == "" {
+			return nil, errInput("ref is required")
+		}
+		ct, body, err := s.Download(r.Context(), in.Ref)
+		if err != nil {
+			return nil, err
+		}
+		if ct == "" {
+			ct = "audio/mpeg"
+		}
+		return map[string]any{
+			"content_type": ct,
+			"bytes_base64": base64.StdEncoding.EncodeToString(body),
+		}, nil
+	}))
+}
+
+type inputErr struct{ msg string }
+
+func (e *inputErr) Error() string { return e.msg }
+
+func errInput(msg string) error { return &inputErr{msg: msg} }
+
+func (s *Server) contractPhoneTranscript(w http.ResponseWriter, r *http.Request) {
+	s.contractTranscript(w, r, "phone/transcript", false)
+}
+func (s *Server) contractMeetingsTranscript(w http.ResponseWriter, r *http.Request) {
+	s.contractTranscript(w, r, "meetings/transcript", true)
+}
+
+func (s *Server) contractTranscript(w http.ResponseWriter, r *http.Request, op string, meeting bool) {
+	env, _, ok := s.readContract(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, httpOK, s.withIdempotency(r.Context(), op, env, func() (any, error) {
+		var in struct {
+			Ref string `json:"ref"`
+		}
+		if err := json.Unmarshal(env.Input, &in); err != nil || in.Ref == "" {
+			return nil, errInput("ref is required")
+		}
+		return s.fetchTranscript(r.Context(), in.Ref, meeting)
+	}))
+}
+
+func (s *Server) fetchTranscript(ctx context.Context, ref string, meeting bool) (map[string]any, error) {
+	ref = strings.TrimSpace(ref)
+	switch {
+	case strings.HasPrefix(ref, "voicemail:"), strings.HasPrefix(ref, "vm:"), strings.HasPrefix(ref, "transcript:vm:"):
+		id := ref
+		for _, p := range []string{"transcript:vm:", "voicemail:", "vm:"} {
+			if strings.HasPrefix(id, p) {
+				id = strings.TrimPrefix(id, p)
+				break
+			}
+		}
+		vm, err := s.GetVoicemail(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		switch vm.Transcription.Status {
+		case transcriptionNone:
+			return map[string]any{"available": false, "text": nil, "content_type": "text/plain", "reason": "none"}, nil
+		case transcriptionReady:
+			return map[string]any{"available": true, "text": vm.Transcription.Content, "content_type": "text/plain", "reason": nil}, nil
+		default:
+			return map[string]any{"available": false, "text": nil, "content_type": "text/plain", "reason": "pending"}, nil
+		}
+	case strings.HasPrefix(ref, "recording:"), strings.HasPrefix(ref, "rec:"), strings.HasPrefix(ref, "transcript:rec:"):
+		id := ref
+		for _, p := range []string{"transcript:rec:", "recording:", "rec:"} {
+			if strings.HasPrefix(id, p) {
+				id = strings.TrimPrefix(id, p)
+				break
+			}
+		}
+		text, ct, err := s.GetRecordingTranscript(ctx, id)
+		if err != nil {
+			var ze *zoomAPIError
+			if errors.As(err, &ze) {
+				// MOD-ZOM-04: refused (12001) → pending so Doc Tender fallback applies.
+				if ze.code() == zoomTranscriptDisabled || ze.Status == httpForbidden || ze.Status == httpBadRequest {
+					return map[string]any{"available": false, "text": nil, "content_type": "text/vtt", "reason": "pending"}, nil
+				}
+			}
+			return nil, err
+		}
+		if ct == "" {
+			ct = "text/vtt"
+		}
+		if strings.TrimSpace(text) == "" {
+			return map[string]any{"available": false, "text": nil, "content_type": ct, "reason": "pending"}, nil
+		}
+		return map[string]any{"available": true, "text": text, "content_type": ct, "reason": nil}, nil
+	case strings.HasPrefix(ref, "meeting-transcript:"), strings.HasPrefix(ref, "transcript:"):
+		uuid := strings.TrimPrefix(strings.TrimPrefix(ref, "meeting-transcript:"), "transcript:")
+		text, ct, err := s.GetMeetingTranscript(ctx, uuid)
+		if err != nil {
+			return transcriptFailure(err)
+		}
+		if ct == "" {
+			ct = "text/vtt"
+		}
+		return map[string]any{"available": true, "text": text, "content_type": ct, "reason": nil}, nil
+	default:
+		if meeting {
+			text, ct, err := s.GetMeetingTranscript(ctx, ref)
+			if err != nil {
+				return transcriptFailure(err)
+			}
+			return map[string]any{"available": true, "text": text, "content_type": ct, "reason": nil}, nil
+		}
+		return map[string]any{"available": false, "text": nil, "content_type": "text/plain", "reason": "pending"}, nil
+	}
+}
+
+func (s *Server) contractPhoneSoftphone(w http.ResponseWriter, r *http.Request) {
+	env, _, ok := s.readContract(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, httpOK, s.withIdempotency(r.Context(), "phone/softphone", env, func() (any, error) {
+		return s.softphoneDescriptor(), nil
+	}))
+}
+
+func (s *Server) contractPhonePlaceCall(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.readContract(w, r); !ok {
+		return
+	}
+	writeJSON(w, httpOK, contractErr("unsupported", "Place calls through the Zoom Smart Embed softphone."))
+}
+
+func (s *Server) contractPhoneStaffMapping(w http.ResponseWriter, r *http.Request) {
+	s.contractStaffMapping(w, r, "phone/staff_mapping")
+}
+func (s *Server) contractMeetingsStaffMapping(w http.ResponseWriter, r *http.Request) {
+	s.contractStaffMapping(w, r, "meetings/staff_mapping")
+}
+
+func (s *Server) contractStaffMapping(w http.ResponseWriter, r *http.Request, op string) {
+	env, _, ok := s.readContract(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, httpOK, s.withIdempotency(r.Context(), op, env, func() (any, error) {
+		users, err := s.ListUsers(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		out := make([]map[string]string, zero, len(users))
+		for _, u := range users {
+			name := u.DisplayName
+			if name == "" {
+				name = strings.TrimSpace(u.FirstName + " " + u.LastName)
+			}
+			row := map[string]string{
+				"provider_user_id": u.ID,
+				"email":            u.Email,
+				"display_name":     name,
+			}
+			out = append(out, row)
+
+		}
+		return map[string]any{"users": out}, nil
+	}))
+}
+
+func (s *Server) contractPhoneBackfill(w http.ResponseWriter, r *http.Request) {
+	env, _, ok := s.readContract(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, httpOK, s.withIdempotency(r.Context(), "phone/backfill", env, func() (any, error) {
+		var in struct {
+			From string `json:"from"`
+			To   string `json:"to"`
+		}
+		if err := json.Unmarshal(env.Input, &in); err != nil || in.From == "" || in.To == "" {
+			return nil, errInput("from and to are required")
+		}
+		from, err := time.Parse(time.RFC3339, in.From)
+		if err != nil {
+			return nil, errInput("from must be RFC 3339")
+		}
+		to, err := time.Parse(time.RFC3339, in.To)
+		if err != nil || to.Before(from) {
+			return nil, errInput("to must be RFC 3339 and no earlier than from")
+		}
+		rows, err := s.ListCallHistory(r.Context(), in.From, in.To)
+		if err != nil {
+			return nil, err
+		}
+		queued := zero
+		for _, row := range rows {
+			direction := row.Direction
+			if direction != "inbound" && direction != "outbound" && direction != "internal" {
+				direction = "inbound"
+			}
+			outbound := direction == "outbound"
+			number, name := row.CallerNumber, row.CallerName
+			if outbound {
+				number, name = row.CalleeNumber, row.CalleeName
+			}
+			data := map[string]any{
+				"provider":             zoom.ProviderID,
+				"source_event":         "backfill",
+				"provider_call_id":     firstNonEmpty(row.CallID, row.ID),
+				"provider_call_log_id": nullEmpty(row.ID),
+				"provider_user_id":     row.UserID,
+				"direction":            direction,
+				"result":               zoom.MapResult(row.Result),
+				"external_number_raw":  nullEmpty(number),
+				"external_name":        nullEmpty(name),
+				"started_at":           nullEmpty(row.DateTime),
+				"ended_at":             nullEmpty(row.EndTime),
+				"duration_seconds":     row.Duration,
+				"has_voicemail":        row.HasVoicemail,
+				"backfilled":           true,
+			}
+			raw, err := json.Marshal(data)
+			if err != nil {
+				return nil, err
+			}
+			added, err := s.insertInbox(r.Context(), "backfill", raw, true, "", true)
+			if err != nil {
+				return nil, err
+			}
+			if added {
+				queued++
+			}
+		}
+		return map[string]any{"queued": queued}, nil
+	}))
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func nullEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func (s *Server) contractMeetingsSummary(w http.ResponseWriter, r *http.Request) {
+	env, _, ok := s.readContract(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, httpOK, s.withIdempotency(r.Context(), "meetings/summary", env, func() (any, error) {
+		var in struct {
+			Ref string `json:"ref"`
+		}
+		if err := json.Unmarshal(env.Input, &in); err != nil || in.Ref == "" {
+			return nil, errInput("ref is required")
+		}
+		uuid := in.Ref
+		for _, p := range []string{"meeting-summary:", "summary:"} {
+			uuid = strings.TrimPrefix(uuid, p)
+		}
+		text, err := s.GetMeetingSummary(r.Context(), uuid)
+		if err != nil {
+			var ze *zoomAPIError
+			if errors.As(err, &ze) && (ze.code() == zoomTranscriptDisabled || ze.Status == httpBadRequest || ze.Status == httpForbidden || ze.Status == httpNotFound) {
+				return map[string]any{"text": nil}, nil
+			}
+			return nil, err
+		}
+		if strings.TrimSpace(text) == "" {
+			return map[string]any{"text": nil}, nil
+		}
+		return map[string]any{"text": text}, nil
+	}))
+}
+
+func (s *Server) contractMeetingsCreateLink(w http.ResponseWriter, r *http.Request) {
+	env, _, ok := s.readContract(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, httpOK, s.withIdempotency(r.Context(), "meetings/create_meeting_link", env, func() (any, error) {
+		var in struct {
+			CalendarEventID    string `json:"calendar_event_id"`
+			Topic              string `json:"topic"`
+			Start              string `json:"start"`
+			DurationMinutes    int    `json:"duration_minutes"`
+			HostProviderUserID string `json:"host_provider_user_id"`
+		}
+		if err := json.Unmarshal(env.Input, &in); err != nil {
+			return nil, errInput("invalid input")
+		}
+		if in.HostProviderUserID == "" {
+			return nil, errInput("host_provider_user_id is required")
+		}
+		if _, err := time.Parse(time.RFC3339, in.Start); err != nil {
+			return nil, errInput("start must be RFC 3339")
+		}
+		if in.DurationMinutes < one {
+			return nil, errInput("duration_minutes must be positive")
+		}
+		join, id, err := s.CreateMeeting(r.Context(), in.HostProviderUserID, in.Topic, in.Start, in.DurationMinutes)
+		if err != nil {
+			return nil, err
+		}
+		_ = in.CalendarEventID
+		return map[string]any{
+			"join_url":            join,
+			"provider_meeting_id": id,
+		}, nil
+	}))
+}
+
+func transcriptFailure(err error) (map[string]any, error) {
+	reason := ""
+	var ze *zoomAPIError
+	switch {
+	case errors.Is(err, errTranscriptMissing):
+		reason = "no transcript recording file"
+	case errors.As(err, &ze) && (ze.code() == zoomTranscriptDisabled || ze.Status == httpBadRequest || ze.Status == httpForbidden):
+		reason = "pending"
+	default:
+		return nil, err
+	}
+	return map[string]any{"available": false, "text": nil, "content_type": "text/vtt", "reason": reason}, nil
+}

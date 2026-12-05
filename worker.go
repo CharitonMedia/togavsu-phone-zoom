@@ -1,0 +1,267 @@
+package phonezoom
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/CharitonMedia/togavsu-phone-zoom/internal/zoom"
+	"github.com/CharitonMedia/togavsu/pkg/modulekit"
+	"github.com/google/uuid"
+)
+
+func settingSeconds(settings map[string]string, key string) (time.Duration, error) {
+	n, err := strconv.Atoi(settings[key])
+	if err != nil || n < one {
+		return time.Duration(zero), fmt.Errorf("invalid %s", key)
+	}
+	return time.Duration(n) * second, nil
+}
+
+// RunWorker runs on the serve process's background context, never a webhook request.
+func (s *Server) RunWorker(ctx context.Context) {
+	// Before the first successful core read, use the manifest's interval solely
+	// to pace retries of an unavailable settings service. Never duplicate defaults.
+	raw, err := packageFS.ReadFile("package/togavsu-module.yaml")
+	if err != nil {
+		s.c.Log.Printf("phone-zoom: worker manifest: %v", err)
+		return
+	}
+	manifest, err := modulekit.ParseManifest(raw)
+	if err != nil {
+		s.c.Log.Printf("phone-zoom: worker manifest: %v", err)
+		return
+	}
+	defaults := map[string]string{}
+	for _, setting := range manifest.Settings {
+		defaults[setting.Key] = setting.Default
+	}
+	interval, err := settingSeconds(defaults, "inbox_retry_seconds")
+	if err != nil {
+		s.c.Log.Printf("phone-zoom: worker interval: %v", err)
+		return
+	}
+	for ctx.Err() == nil {
+		settings, err := s.loadSettingsMap(ctx)
+		if err == nil {
+			var nextInterval time.Duration
+			nextInterval, err = settingSeconds(settings, "inbox_retry_seconds")
+			if err == nil {
+				interval = nextInterval
+				for ctx.Err() == nil {
+					did, processErr := s.processNextInbox(ctx, settings)
+					if processErr != nil {
+						s.c.Log.Printf("phone-zoom: inbox worker: %v", processErr)
+						break
+					}
+					if !did {
+						break
+					}
+				}
+				for ctx.Err() == nil {
+					did, checkErr := s.checkNextTranscript(ctx, settings)
+					if checkErr != nil {
+						s.c.Log.Printf("phone-zoom: transcript worker: %v", checkErr)
+						break
+					}
+					if !did {
+						break
+					}
+				}
+				if s.c.DB != nil {
+					if _, e := s.c.DB.ExecContext(ctx, `DELETE FROM contract_request_ids WHERE created_at<$1`, s.now().Add(-time.Duration(contractRequestRetentionDays)*hoursPerDay)); e != nil && ctx.Err() == nil {
+						s.c.Log.Printf("phone-zoom: receipt cleanup: %v", e)
+					}
+				}
+			}
+		}
+		if err != nil && ctx.Err() == nil {
+			s.c.Log.Printf("phone-zoom: worker settings: %v", err)
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// ProcessNextInbox claims one due row with SKIP LOCKED. Successful pushes are
+// checkpointed before retrying remaining events; processed means all pushes succeeded.
+func (s *Server) ProcessNextInbox(ctx context.Context) (bool, error) {
+	settings, err := s.loadSettingsMap(ctx)
+	if err != nil {
+		return false, err
+	}
+	return s.processNextInbox(ctx, settings)
+}
+
+func (s *Server) processNextInbox(ctx context.Context, settings map[string]string) (bool, error) {
+	ctx = context.WithValue(ctx, settingsSnapshotKey{}, settings)
+	retry, err := settingSeconds(settings, "inbox_retry_seconds")
+	if err != nil {
+		return false, err
+	}
+	transcriptRetry, err := settingSeconds(settings, "transcript_retry_seconds")
+	if err != nil {
+		return false, err
+	}
+	if s.c.DB == nil {
+		return false, fmt.Errorf("module database unavailable")
+	}
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var id, event string
+	var raw []byte
+	var backfilled bool
+	var delivered int
+	err = tx.QueryRowContext(ctx, `SELECT id,event_name,payload,backfilled,delivered_count FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`, s.now()).Scan(&id, &event, &raw, &backfilled, &delivered)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var full map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&full); err != nil {
+		return false, err
+	}
+	events := zoom.MapEvents(event, full)
+	if backfilled {
+		events = []zoom.ContractEvent{{Type: "call.completed", Data: full}}
+	}
+	for ref, location := range zoom.ArtifactURLs(event, full) {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO artifact_locations(ref,download_url)VALUES($1,$2) ON CONFLICT(ref) DO UPDATE SET download_url=EXCLUDED.download_url`, ref, location); err != nil {
+			return false, err
+		}
+	}
+	var pushErr error
+	for delivered < len(events) {
+		ev := events[delivered]
+		contract := phoneContract
+		if strings.HasPrefix(ev.Type, "meeting.") {
+			contract = meetingsContract
+		}
+		if pushErr = s.pushContractEvent(ctx, contract, ev.Type, ev.Data, uuid.NewSHA1(uuid.NameSpaceOID, []byte(id+":"+strconv.Itoa(delivered))).String()); pushErr != nil {
+			break
+		}
+		if ev.Type == "voicemail.ready" {
+			if ref, ok := ev.Data["transcript_ref"].(string); ok && ref != "" && s.voicemailTranscriptPending(ctx, ref) {
+				data, err := json.Marshal(ev.Data)
+				if err != nil {
+					return false, err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO pending_transcripts(ref,event_data,next_check_at)VALUES($1,$2::jsonb,$3) ON CONFLICT(ref) DO NOTHING`, ref, string(data), s.now().Add(transcriptRetry)); err != nil {
+					return false, err
+				}
+			}
+		}
+		delivered++
+	}
+	status, detail := "processed", ""
+	retries := zero
+	var processed any = s.now()
+	if pushErr != nil {
+		status = "failed"
+		retries = one
+		detail = "Core event delivery failed; retry scheduled."
+		processed = nil
+		s.c.Log.Printf("phone-zoom: contract push: %v", pushErr)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE webhook_inbox SET status=$2,status_detail=$3,processed_at=$4,delivered_count=$5,retry_count=retry_count+$7,next_attempt_at=$6 WHERE id=$1`, id, status, detail, processed, delivered, s.now().Add(retry), retries); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// CheckNextTranscript polls one pending voicemail and re-emits its provider ids
+// when Zoom marks it ready. Unknown statuses stay pending; 999 is terminal none.
+func (s *Server) CheckNextTranscript(ctx context.Context) (bool, error) {
+	settings, err := s.loadSettingsMap(ctx)
+	if err != nil {
+		return false, err
+	}
+	return s.checkNextTranscript(ctx, settings)
+}
+
+func (s *Server) checkNextTranscript(ctx context.Context, settings map[string]string) (bool, error) {
+	ctx = context.WithValue(ctx, settingsSnapshotKey{}, settings)
+	interval, err := settingSeconds(settings, "transcript_retry_seconds")
+	if err != nil {
+		return false, err
+	}
+	if s.c.DB == nil {
+		return false, fmt.Errorf("module database unavailable")
+	}
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var ref string
+	var raw []byte
+	err = tx.QueryRowContext(ctx, `SELECT ref,event_data FROM pending_transcripts WHERE next_check_at<=$1 ORDER BY next_check_at FOR UPDATE SKIP LOCKED LIMIT 1`, s.now()).Scan(&ref, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	vm, fetchErr := s.GetVoicemail(ctx, strings.TrimPrefix(ref, "voicemail:"))
+	completed := voicemailExpired(fetchErr) || (fetchErr == nil && vm.Transcription.Status == transcriptionNone)
+	if fetchErr == nil && vm.Transcription.Status == transcriptionReady {
+		var data map[string]any
+		if err := json.Unmarshal(raw, &data); err != nil {
+			return false, err
+		}
+		fetchErr = s.pushContractEvent(ctx, phoneContract, "voicemail.ready", data, uuid.NewSHA1(uuid.NameSpaceOID, []byte("transcript-ready:"+ref)).String())
+		completed = fetchErr == nil
+	}
+	if completed {
+		_, err = tx.ExecContext(ctx, `DELETE FROM pending_transcripts WHERE ref=$1`, ref)
+	} else {
+		_, err = tx.ExecContext(ctx, `UPDATE pending_transcripts SET next_check_at=$2,retry_count=retry_count+1 WHERE ref=$1`, ref, s.now().Add(interval))
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if fetchErr != nil {
+		s.c.Log.Printf("phone-zoom: voicemail transcript retry failed: %v", fetchErr)
+	}
+	return true, nil
+}
+
+// A missing voicemail is terminal, just like an explicitly absent transcript.
+func voicemailExpired(err error) bool {
+	var ze *zoomAPIError
+	return errors.As(err, &ze) && (ze.Status == http.StatusNotFound || ze.Status == http.StatusGone)
+}
+
+func (s *Server) voicemailTranscriptPending(ctx context.Context, ref string) bool {
+	vm, err := s.GetVoicemail(ctx, strings.TrimPrefix(ref, "voicemail:"))
+	if voicemailExpired(err) {
+		return false
+	}
+	// An outage leaves the unknown status pending, so the event survives it.
+	return err != nil || (vm.Transcription.Status != transcriptionReady && vm.Transcription.Status != transcriptionNone)
+}
