@@ -11,6 +11,16 @@ container:
   digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   port: 8080
   events: /events
+network:
+  - host: zoom.us
+    port: 443
+    reason: Get Zoom sign-in tokens and download recordings and voicemail.
+  - host: api.zoom.us
+    port: 443
+    reason: Read Zoom calls and users and manage meetings.
+  - host: "*.zoom.us"
+    port: 443
+    reason: Download recordings, transcripts and voicemail from Zoom subdomains.
 permissions:
   - scope: contracts:provide
     reason: Provide phone.provider.v1 and meetings.provider.v1 to the phone module.
