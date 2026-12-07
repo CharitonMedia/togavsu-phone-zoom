@@ -48,6 +48,7 @@
 <section>
 <h2>Credentials</h2>
 <form method="post" action="{{prefix}}/api/settings">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="context" value="{{.Context}}">
 <input type="hidden" name="_return" value="/setup">
 <label>Zoom account id <input name="zoom_account_id" value="{{index .Data.Settings "zoom_account_id"}}" autocomplete="off"></label>

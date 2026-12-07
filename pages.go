@@ -7,11 +7,13 @@ import (
 	"net/url"
 
 	"github.com/CharitonMedia/togavsu-phone-zoom/internal/zoom"
+	"github.com/CharitonMedia/togavsu/pkg/modulekit"
 )
 
 type pageData struct {
 	Title   string
 	Context string
+	CSRF    string
 	Viewer  viewer
 	Data    any
 	Message string
@@ -79,6 +81,7 @@ func (s *Server) setupPage(w http.ResponseWriter, r *http.Request, v viewer) {
 	}
 	s.render(w, http.StatusOK, "setup", pageData{
 		Title: "Zoom setup", Context: v.Token, Viewer: v, Data: data, Message: r.URL.Query().Get("message"),
+		CSRF: r.Header.Get(modulekit.FrameSessionCSRFHeader),
 	})
 }
 

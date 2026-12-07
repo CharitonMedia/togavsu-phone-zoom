@@ -5,17 +5,19 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"github.com/CharitonMedia/togavsu-phone-zoom/internal/fakezoom"
-	"github.com/CharitonMedia/togavsu-phone-zoom/internal/zoom"
+	"html"
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/CharitonMedia/togavsu-phone-zoom/internal/fakezoom"
+	"github.com/CharitonMedia/togavsu-phone-zoom/internal/zoom"
 	"github.com/google/uuid"
 )
 
@@ -441,10 +443,12 @@ func TestSettingsSaveAdminOnlyAndCredentialRefresh(t *testing.T) {
 		for _, path := range []string{"/setup", "/api/setup"} {
 			k.want(k.As(role).Raw("GET", "/m/phone-zoom"+path, nil, "X-Togavsu-Context-Token", token), 404)
 		}
-		k.want(k.As(role).Raw("POST", "/m/phone-zoom/api/settings", []byte(`{"zoom_client_id":"ignored"}`), "Content-Type", "application/json", "X-Togavsu-Context-Token", token), 404)
+		// Opaque frame API requests carry the viewer context without session cookies.
+		k.want(k.NewClient().Raw("POST", "/m/phone-zoom/api/settings", []byte(`{"zoom_client_id":"ignored"}`), "Content-Type", "application/json", "X-Togavsu-Context-Token", token), 404)
 	}
 	token := k.ContextFor("admin", "phone-zoom", "")
 	page := k.want(k.Admin.Raw("GET", "/m/phone-zoom/setup", nil, "X-Togavsu-Context-Token", token), 200)
+	csrf := frameCSRF(t, page.Body)
 	for _, scope := range zoom.AdminScopes {
 		if !strings.Contains(page.Body, scope) {
 			t.Fatalf("setup omits %s", scope)
@@ -463,7 +467,7 @@ func TestSettingsSaveAdminOnlyAndCredentialRefresh(t *testing.T) {
 	newCreds := map[string]string{"zoom_account_id": uuid.NewString(), "zoom_client_id": uuid.NewString(), "zoom_client_secret": uuid.NewString(), "zoom_webhook_secret": uuid.NewString(), "inbox_retry_seconds": "2", "transcript_retry_seconds": "3"}
 	raw, _ := json.Marshal(newCreds)
 
-	r := k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", raw, "Content-Type", "application/json", "X-Togavsu-Context-Token", token), 200)
+	r := k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", raw, "Content-Type", "application/json", "X-Togavsu-Context-Token", token, "X-CSRF-Token", csrf), 200)
 	if !strings.Contains(r.Body, `"saved":true`) {
 		t.Fatal("settings not saved")
 	}
@@ -514,7 +518,7 @@ func TestSettingsSaveAdminOnlyAndCredentialRefresh(t *testing.T) {
 		t.Fatal("retry settings not saved")
 	}
 	bad, _ := json.Marshal(map[string]string{"inbox_retry_seconds": "0"})
-	k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", bad, "Content-Type", "application/json", "X-Togavsu-Context-Token", token), 422)
+	k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", bad, "Content-Type", "application/json", "X-Togavsu-Context-Token", token, "X-CSRF-Token", csrf), 422)
 }
 
 func TestSideEffectReceiptsRetentionAndUnavailable(t *testing.T) {
@@ -570,12 +574,22 @@ func TestSetupSettingsWriteThroughCore(t *testing.T) {
 	k := installed(t)
 	k.stopWorker()
 	token := k.ContextFor("admin", "phone-zoom", "")
-	r := k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", []byte(`{"inbox_retry_seconds":"2"}`), "Content-Type", "application/json", "X-Togavsu-Context-Token", token), 200)
+	setup := k.want(k.Admin.Raw("GET", "/m/phone-zoom/setup", nil, "X-Togavsu-Context-Token", token), 200)
+	csrf := frameCSRF(t, setup.Body)
+	if csrf == k.Admin.CSRF {
+		t.Fatal("setup exposed the core session CSRF token")
+	}
+	// The core now rejects ordinary session tokens on module frame writes.
+	refused := k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", []byte(`{"inbox_retry_seconds":"2"}`), "Content-Type", "application/json", "X-Togavsu-Context-Token", token), 403)
+	if refused.JSON["code"] != "csrf_required" {
+		t.Fatalf("wrong refusal: %s", refused.Body)
+	}
+	r := k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", []byte(`{"inbox_retry_seconds":"2"}`), "Content-Type", "application/json", "X-Togavsu-Context-Token", token, "X-CSRF-Token", csrf), 200)
 	if r.JSON["saved"] != true {
 		t.Fatal("settings save was not acknowledged")
 	}
-	form := url.Values{"inbox_retry_seconds": {"3"}, "context": {token}, "_return": {"/setup"}}
-	page := k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", []byte(form.Encode()), "Content-Type", "application/x-www-form-urlencoded"), 303)
+	form := url.Values{"csrf": {csrf}, "inbox_retry_seconds": {"3"}, "context": {token}, "_return": {"/setup"}}
+	page := k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", []byte(form.Encode()), "Content-Type", "application/x-www-form-urlencoded", "X-CSRF-Token", ""), 303)
 	if !strings.HasPrefix(page.Loc, "/m/phone-zoom/setup?") {
 		t.Fatal("successful form save did not return to setup")
 	}
@@ -591,7 +605,7 @@ func TestSetupSettingsWriteThroughCore(t *testing.T) {
 		if !withReturn {
 			form.Del("_return")
 		}
-		page = k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", []byte(form.Encode()), "Content-Type", "application/x-www-form-urlencoded"), 502)
+		page = k.want(k.Admin.Raw("POST", "/m/phone-zoom/api/settings", []byte(form.Encode()), "Content-Type", "application/x-www-form-urlencoded", "X-CSRF-Token", ""), 502)
 		if !strings.Contains(page.Body, "<!doctype html>") {
 			t.Fatal("form failure did not render an error page")
 		}
@@ -784,4 +798,14 @@ func TestCoreSuppliesManifestRetryDefaults(t *testing.T) {
 	if found["inbox_retry_seconds"] != "30" || found["transcript_retry_seconds"] != "60" {
 		t.Fatal("core does not return the manifest retry defaults")
 	}
+}
+
+// frameCSRF reads the token delivered by a real authenticated module-frame GET.
+func frameCSRF(t *testing.T, page string) string {
+	t.Helper()
+	match := regexp.MustCompile(`name="csrf" value="([^"]+)"`).FindStringSubmatch(page)
+	if len(match) != 2 {
+		t.Fatal("setup form omits the frame CSRF token")
+	}
+	return html.UnescapeString(match[1])
 }
