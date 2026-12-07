@@ -1,5 +1,7 @@
 # Togavsu Zoom
 
+This module connects to the Togavsu core and, through HTTPS_PROXY, zoom.us, api.zoom.us and *.zoom.us for API calls and downloads; the softphone opens applications.zoom.us in your browser.
+
 A Togavsu marketplace module (`phone-zoom`). Connects Zoom Phone and Zoom Meetings to the phone module through their provider contracts.
 
 The spec is [docs/SPEC.md](docs/SPEC.md). Build rules are in [AGENTS.md](AGENTS.md).
