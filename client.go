@@ -157,7 +157,19 @@ func (s *Server) zoomDo(ctx context.Context, method, apiPath string, body []byte
 			continue
 		}
 		if resp.StatusCode == httpTooMany && attempt < maxHTTPRetries {
-			time.Sleep(time.Duration(one<<attempt) * second)
+			// Honor Retry-After, else back off exponentially (Unified's zoomFetch).
+			wait := time.Duration(one<<attempt) * second
+			if n, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && n > zero {
+				wait = time.Duration(n) * second
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, nil, ctx.Err()
+			case <-timer.C:
+			}
+			lastErr = &zoomAPIError{Status: resp.StatusCode, Body: raw}
 			continue
 		}
 		return resp, raw, nil
@@ -243,10 +255,15 @@ func (s *Server) GetRecordingTranscript(ctx context.Context, recordingID string)
 
 // CreateMeeting makes a Zoom meeting for the host and returns join_url and id.
 func (s *Server) CreateMeeting(ctx context.Context, hostUserID, topic, start string, durationMinutes int) (joinURL, meetingID string, err error) {
+	at, err := time.Parse(time.RFC3339, start)
+	if err != nil {
+		return "", "", errInput("start must be RFC 3339")
+	}
 	body := map[string]any{
-		"topic":      topic,
-		"type":       two, // scheduled
-		"start_time": start,
+		"topic": topic,
+		"type":  two, // scheduled
+		// Zoom reads yyyy-MM-ddTHH:mm:ssZ as GMT; an offset form is not one it lists.
+		"start_time": at.UTC().Format("2006-01-02T15:04:05Z"),
 		"duration":   durationMinutes,
 	}
 	var out struct {

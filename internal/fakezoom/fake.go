@@ -128,6 +128,7 @@ type Server struct {
 	callHistoryPageSize int
 	failures            map[string]int
 	failOnce            map[string]int
+	retryAfter          map[string]string
 	audio               map[string][]byte // path after /v2 → bytes
 }
 
@@ -141,7 +142,7 @@ func Start(t testing.TB, config Config) *Server {
 	t.Helper()
 	s := &Server{
 		accessToken: uuid.NewString(),
-		failures:    map[string]int{}, failOnce: map[string]int{},
+		failures:    map[string]int{}, failOnce: map[string]int{}, retryAfter: map[string]string{},
 		tokenScope:  "phone:read:admin meeting:write:admin",
 		expiresIn:   config.TokenExpiresIn,
 		phoneUsers:  map[string]map[string]any{},
@@ -414,8 +415,12 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		failure = once
 		delete(s.failOnce, path)
 	}
+	retryAfter := s.retryAfter[path]
 	s.mu.Unlock()
 	if failure != zero {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
 		writeJSON(w, failure, map[string]any{"code": failure, "message": "Synthetic Zoom failure"})
 		return
 	}
@@ -671,4 +676,11 @@ func (s *Server) FailOnce(path string, status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failOnce[path] = status
+}
+
+// RetryAfter adds a Retry-After header (seconds) to scripted failures on path.
+func (s *Server) RetryAfter(path, seconds string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.retryAfter[path] = seconds
 }
