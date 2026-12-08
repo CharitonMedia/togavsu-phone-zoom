@@ -484,8 +484,8 @@ func TestArtifactsTranscriptsSummaryAndOutages(t *testing.T) {
 	assertTranscript(t, k.callContract("meetings.provider.v1", "transcript", map[string]string{"ref": "meeting-transcript:no-transcript"}).Body, false, "no transcript recording file")
 	for _, tc := range []struct{ contract, op, ref, path string }{
 		{"phone.provider.v1", "transcript", "recording:rec-outage", "/phone/recording_transcript/download/rec-outage"},
-		{"meetings.provider.v1", "transcript", "meeting-transcript:" + uuid, "/meetings/" + url.PathEscape(uuid) + "/recordings"},
-		{"meetings.provider.v1", "summary", "meeting-summary:" + uuid, "/meetings/" + url.PathEscape(uuid) + "/meeting_summary"},
+		{"meetings.provider.v1", "transcript", "meeting-transcript:" + uuid, "/meetings/" + fakezoom.EncodeURIComponent(uuid) + "/recordings"},
+		{"meetings.provider.v1", "summary", "meeting-summary:" + uuid, "/meetings/" + fakezoom.EncodeURIComponent(uuid) + "/meeting_summary"},
 	} {
 		for _, status := range []int{500, 401} {
 			k.fake.Fail(tc.path, status)
@@ -495,6 +495,47 @@ func TestArtifactsTranscriptsSummaryAndOutages(t *testing.T) {
 	}
 	if k.moduleCount(`SELECT count(*) FROM contract_request_ids`) != 0 {
 		t.Fatal("fetch results retained")
+	}
+}
+
+// Transcripts and summaries follow Unified: what Zoom doesn't have is a result,
+// not an error, and an AI Companion summary reads overview, labeled sections,
+// then next steps.
+func TestTranscriptsNotAvailableAndSummaryComposition(t *testing.T) {
+	k := installed(t)
+	k.stopWorker()
+	// No cloud recording at all: Zoom answers 404 (code 3301).
+	assertTranscript(t, k.want(k.callContract("meetings.provider.v1", "transcript", map[string]string{"ref": "meeting-transcript:never/recorded+=="}), 200).Body, false, "no transcript recording file")
+	// A phone recording transcript Zoom doesn't have yet stays pending for Doc Tender.
+	assertTranscript(t, k.want(k.callContract("phone.provider.v1", "transcript", map[string]string{"ref": "recording:rec-not-yet"}), 200).Body, false, "pending")
+	// A blank transcript download is not available.
+	k.fake.SetRecordingTranscript("rec-blank", "  \n")
+	assertTranscript(t, k.want(k.callContract("phone.provider.v1", "transcript", map[string]string{"ref": "recording:rec-blank"}), 200).Body, false, "pending")
+	// A voicemail marked ready with no words records no transcript.
+	k.fake.SetVoicemail("vm-blank", 2, "", "")
+	assertTranscript(t, k.want(k.callContract("phone.provider.v1", "transcript", map[string]string{"ref": "voicemail:vm-blank"}), 200).Body, false, "none")
+
+	uuid := "Zx9/Qr+St=="
+	k.fake.SetMeetingSummary(fakezoom.MeetingSummary{
+		MeetingUUID:     uuid,
+		SummaryOverview: "Jordan Testwell met Avery Sample about Sample v. Placeholder.",
+		SummaryDetails: []fakezoom.SummarySection{
+			{Label: "Deadlines", Summary: "Answer due in Testcounty."},
+			{Label: "Empty", Summary: " "},
+			{Summary: "Unlabeled note."},
+		},
+		NextSteps:      []string{"Send the engagement letter", " "},
+		SummaryContent: "Raw text used only when nothing structured exists.",
+	})
+	r := k.want(k.callContract("meetings.provider.v1", "summary", map[string]string{"ref": "meeting-summary:" + uuid}), 200)
+	var sum struct {
+		OK     bool
+		Result struct{ Text string }
+	}
+	k.decode(r, &sum)
+	want := "Jordan Testwell met Avery Sample about Sample v. Placeholder.\n\nDeadlines:\nAnswer due in Testcounty.\n\nUnlabeled note.\n\nNext steps:\n- Send the engagement letter"
+	if !sum.OK || sum.Result.Text != want {
+		t.Fatalf("summary text = %q, want %q", sum.Result.Text, want)
 	}
 }
 

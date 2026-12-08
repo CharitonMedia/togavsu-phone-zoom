@@ -65,18 +65,24 @@ type Recording struct {
 
 // MeetingSummary is AI Companion summary detail / list item.
 type MeetingSummary struct {
-	MeetingUUID      string              `json:"meeting_uuid"`
-	MeetingID        int64               `json:"meeting_id,omitempty"`
-	MeetingTopic     string              `json:"meeting_topic,omitempty"`
-	MeetingHostID    string              `json:"meeting_host_id,omitempty"`
-	MeetingHostEmail string              `json:"meeting_host_email,omitempty"`
-	MeetingStartTime string              `json:"meeting_start_time,omitempty"`
-	MeetingEndTime   string              `json:"meeting_end_time,omitempty"`
-	SummaryTitle     string              `json:"summary_title,omitempty"`
-	SummaryOverview  string              `json:"summary_overview,omitempty"`
-	SummaryDetails   []map[string]string `json:"summary_details,omitempty"`
-	NextSteps        []string            `json:"next_steps,omitempty"`
-	SummaryContent   string              `json:"summary_content,omitempty"`
+	MeetingUUID      string           `json:"meeting_uuid"`
+	MeetingID        int64            `json:"meeting_id,omitempty"`
+	MeetingTopic     string           `json:"meeting_topic,omitempty"`
+	MeetingHostID    string           `json:"meeting_host_id,omitempty"`
+	MeetingHostEmail string           `json:"meeting_host_email,omitempty"`
+	MeetingStartTime string           `json:"meeting_start_time,omitempty"`
+	MeetingEndTime   string           `json:"meeting_end_time,omitempty"`
+	SummaryTitle     string           `json:"summary_title,omitempty"`
+	SummaryOverview  string           `json:"summary_overview,omitempty"`
+	SummaryDetails   []SummarySection `json:"summary_details,omitempty"`
+	NextSteps        []string         `json:"next_steps,omitempty"`
+	SummaryContent   string           `json:"summary_content,omitempty"`
+}
+
+// SummarySection is one labeled section of an AI Companion meeting summary.
+type SummarySection struct {
+	Label   string `json:"label,omitempty"`
+	Summary string `json:"summary,omitempty"`
 }
 
 // MeetingRecordingFile is one cloud recording file on a meeting.
@@ -541,7 +547,11 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		return
 
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/meeting_summary"):
-		uuid := meetingUUIDFromPath(path, "/meeting_summary")
+		uuid, ok := meetingUUIDFromPath(path, "/meeting_summary")
+		if !ok {
+			writeJSON(w, httpBadRequest, map[string]any{"code": zoomInvalidParameter, "message": "Invalid meeting id."})
+			return
+		}
 		s.mu.Lock()
 		sum, ok := s.summaries[uuid]
 		s.mu.Unlock()
@@ -553,7 +563,11 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		return
 
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/recordings") && strings.HasPrefix(path, "/meetings/"):
-		uuid := meetingUUIDFromPath(path, "/recordings")
+		uuid, ok := meetingUUIDFromPath(path, "/recordings")
+		if !ok {
+			writeJSON(w, httpBadRequest, map[string]any{"code": zoomInvalidParameter, "message": "Invalid meeting id."})
+			return
+		}
 		s.mu.Lock()
 		files, ok := s.meetingRecs[uuid]
 		s.mu.Unlock()
@@ -613,20 +627,23 @@ func (s *Server) bearerOK(r *http.Request) bool {
 	return strings.TrimSpace(h[len(p):]) == s.accessToken
 }
 
-// meetingUUIDFromPath pulls the meeting uuid from /meetings/{uuid}/{suffix},
-// undoing one or two layers of URL encoding (Zoom requires double-encoding).
-func meetingUUIDFromPath(path, suffix string) string {
-	rest := strings.TrimPrefix(path, "/meetings/")
-	rest = strings.TrimSuffix(rest, suffix)
-	once, err := url.PathUnescape(rest)
-	if err != nil {
-		return rest
+// meetingUUIDFromPath pulls the meeting uuid from /meetings/{uuid}/{suffix}.
+// path is the request path after the server's own decoding, so a correctly
+// double-encoded uuid still reads as one encodeURIComponent layer here. Zoom
+// answers 400 "Invalid meeting id" to a uuid encoded once or with a bare '+'
+// (Unified recon 2026-06-19), so anything else is refused.
+func meetingUUIDFromPath(path, suffix string) (string, bool) {
+	once := strings.TrimSuffix(strings.TrimPrefix(path, "/meetings/"), suffix)
+	uuid, err := url.PathUnescape(once)
+	if err != nil || uuid == "" || EncodeURIComponent(uuid) != once {
+		return "", false
 	}
-	twice, err := url.PathUnescape(once)
-	if err != nil {
-		return once
-	}
-	return twice
+	return uuid, true
+}
+
+// EncodeURIComponent is JavaScript's encodeURIComponent for a meeting uuid.
+func EncodeURIComponent(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -195,7 +195,18 @@ func TestMeetingSummaryDoubleEncodedUUID(t *testing.T) {
 	c := s.Client()
 	tok := token(t, s, c)
 
-	enc := url.PathEscape(url.PathEscape(rawUUID))
+	once := url.PathEscape(url.PathEscape(rawUUID))
+	req, _ := http.NewRequest(http.MethodGet, s.URL+"/v2/meetings/"+once+"/meeting_summary", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != httpBadRequest {
+		t.Fatalf("a uuid with a bare '+' = %d, want 400", res.StatusCode)
+	}
+	enc := EncodeURIComponent(EncodeURIComponent(rawUUID))
 	sum := getJSON(t, c, tok, s.URL+"/v2/meetings/"+enc+"/meeting_summary")
 	if sum["summary_overview"] == nil {
 		t.Fatalf("summary %#v", sum)

@@ -544,7 +544,7 @@ func (s *Server) downloadURL(ctx context.Context, rawURL string) (string, []byte
 }
 
 func (s *Server) downloadMeetingRecordingFile(ctx context.Context, meetingUUID, fileID string) (string, []byte, error) {
-	enc := url.PathEscape(url.PathEscape(meetingUUID))
+	enc := meetingPathUUID(meetingUUID)
 	var listing struct {
 		RecordingFiles []struct {
 			ID          string `json:"id"`
@@ -566,44 +566,78 @@ func (s *Server) downloadMeetingRecordingFile(ctx context.Context, meetingUUID, 
 	return "", nil, &operationError{Code: "expired", Message: "The meeting recording is no longer available."}
 }
 
-// GetMeetingSummary fetches AI Companion summary text for a meeting uuid.
+// meetingPathUUID double-encodes a meeting uuid for a path segment, exactly as
+// Unified's encodeURIComponent(encodeURIComponent(uuid)): Zoom answers 400
+// "Invalid meeting id" when a uuid holding '/' or '+' is encoded once.
+func meetingPathUUID(uuid string) string {
+	return encodeURIComponent(encodeURIComponent(uuid))
+}
+
+func encodeURIComponent(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
+// MeetingSummaryDetail is the AI Companion summary detail Zoom returns.
+type MeetingSummaryDetail struct {
+	SummaryOverview string `json:"summary_overview"`
+	SummaryDetails  []struct {
+		Label   string `json:"label"`
+		Summary string `json:"summary"`
+	} `json:"summary_details"`
+	NextSteps      []string `json:"next_steps"`
+	SummaryContent string   `json:"summary_content"`
+}
+
+// GetMeetingSummary fetches the AI Companion summary for a meeting uuid and
+// composes its text as Unified's composeMeetingSummaryBody does.
 func (s *Server) GetMeetingSummary(ctx context.Context, meetingUUID string) (string, error) {
-	enc := url.PathEscape(url.PathEscape(meetingUUID))
-	var sum struct {
-		SummaryOverview string              `json:"summary_overview"`
-		SummaryContent  string              `json:"summary_content"`
-		SummaryDetails  []map[string]string `json:"summary_details"`
-		NextSteps       []string            `json:"next_steps"`
-	}
+	enc := meetingPathUUID(meetingUUID)
+	var sum MeetingSummaryDetail
 	if err := s.zoomJSON(ctx, http.MethodGet, "/meetings/"+enc+"/meeting_summary", nil, &sum); err != nil {
 		return "", err
 	}
-	if sum.SummaryContent != "" {
-		return sum.SummaryContent, nil
+	return composeMeetingSummary(sum), nil
+}
+
+// composeMeetingSummary is the overview, then each labeled section, then the
+// next steps, joined by blank lines; the raw summary_content only when nothing
+// structured is present (Unified's composeMeetingSummaryBody).
+func composeMeetingSummary(d MeetingSummaryDetail) string {
+	var parts []string
+	if overview := strings.TrimSpace(d.SummaryOverview); overview != "" {
+		parts = append(parts, overview)
 	}
-	if sum.SummaryOverview != "" {
-		return sum.SummaryOverview, nil
-	}
-	var b strings.Builder
-	for _, d := range sum.SummaryDetails {
-		for k, v := range d {
-			b.WriteString(k)
-			b.WriteString(": ")
-			b.WriteString(v)
-			b.WriteByte('\n')
+	for _, section := range d.SummaryDetails {
+		label := strings.TrimSpace(section.Label)
+		text := strings.TrimSpace(section.Summary)
+		switch {
+		case text == "":
+		case label != "":
+			parts = append(parts, label+":\n"+text)
+		default:
+			parts = append(parts, text)
 		}
 	}
-	for _, n := range sum.NextSteps {
-		b.WriteString("- ")
-		b.WriteString(n)
-		b.WriteByte('\n')
+	var steps []string
+	for _, step := range d.NextSteps {
+		if step = strings.TrimSpace(step); step != "" {
+			steps = append(steps, "- "+step)
+		}
 	}
-	return strings.TrimSpace(b.String()), nil
+	if len(steps) > zero {
+		parts = append(parts, "Next steps:\n"+strings.Join(steps, "\n"))
+	}
+	if len(parts) == zero {
+		if content := strings.TrimSpace(d.SummaryContent); content != "" {
+			parts = append(parts, content)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
 // GetMeetingTranscript fetches a cloud-recording TRANSCRIPT for a meeting uuid.
 func (s *Server) GetMeetingTranscript(ctx context.Context, meetingUUID string) (text, contentType string, err error) {
-	enc := url.PathEscape(url.PathEscape(meetingUUID))
+	enc := meetingPathUUID(meetingUUID)
 	var listing struct {
 		RecordingFiles []struct {
 			FileType    string `json:"file_type"`
