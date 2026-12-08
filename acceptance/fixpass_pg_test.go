@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"html"
 	"net/http"
 	"net/url"
@@ -279,7 +280,7 @@ func TestPaginatedBackfillRetriesWithoutLoss(t *testing.T) {
 	k.stopWorker()
 	k.fake.SetCallHistoryPageSize(1)
 	for _, id := range []string{"call-1", "call-2"} {
-		k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-" + id, CallID: id, Direction: "inbound", Result: "Call connected", DateTime: "2026-11-19T14:00:00Z", EndTime: "2026-11-19T14:01:00Z", Duration: 60, UserID: "zu_jordan_testwell"})
+		k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-" + id, CallID: id, Direction: "inbound", CallResult: "Call connected", CallerName: "Avery Sample", StartTime: "2026-11-19T14:00:00Z", EndTime: "2026-11-19T14:01:00Z", Duration: 60, CalleeUserID: "zu_jordan_testwell"})
 	}
 	r := k.want(k.callContract("phone.provider.v1", "backfill", map[string]string{"from": "2026-11-19T00:00:00Z", "to": "2026-11-20T00:00:00Z"}), 200)
 	var out struct {
@@ -310,7 +311,9 @@ func TestPaginatedBackfillRetriesWithoutLoss(t *testing.T) {
 	}
 	for _, e := range k.cons.Events() {
 		data := e["data"].(map[string]any)
-		if data["backfilled"] != true || data["ended_at"] != "2026-11-19T14:01:00Z" {
+		if data["backfilled"] != true || data["ended_at"] != "2026-11-19T14:01:00Z" || data["started_at"] != "2026-11-19T14:00:00Z" ||
+			data["result"] != "connected" || data["external_number_raw"] != "+15555550100" || data["external_name"] != "Avery Sample" ||
+			data["provider_user_id"] != "zu_jordan_testwell" || data["duration_seconds"] != float64(60) {
 			t.Fatalf("incorrect backfill event: %v", data)
 		}
 	}
@@ -325,6 +328,66 @@ func TestPaginatedBackfillRetriesWithoutLoss(t *testing.T) {
 	}
 	if pages != 2 {
 		t.Fatalf("%d pages", pages)
+	}
+}
+
+// Backfill over a range longer than Zoom's one-month call_history window asks in
+// date windows, keeps only calls inside the exact range, and maps the live
+// call_history field names (outbound uses the callee number and caller user).
+func TestBackfillLongRangeUsesDateWindowsAndLiveFields(t *testing.T) {
+	k := installed(t)
+	k.stopWorker()
+	k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-out", CallID: "call-out", Direction: "outbound", CallResult: "No Answer", CallerDIDNumber: "+15555550101", CalleeDIDNumber: "+15555550100", CalleeName: "Riley Placeholder", CallerUserID: "zu_jordan_testwell", StartTime: "2026-08-15T15:00:00Z", EndTime: "2026-08-15T15:00:30Z", Duration: 30})
+	k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-in", CallID: "call-in", Direction: "inbound", CallResult: "Call connected", CalleeUserID: "zu_jordan_testwell", StartTime: "2026-10-20T15:00:00Z", Duration: 90})
+	k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-early", CallID: "call-early", Direction: "inbound", CallResult: "Call connected", StartTime: "2026-07-31T23:00:00Z"})
+	k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-nocallid", Direction: "inbound", StartTime: "2026-09-01T15:00:00Z"})
+	r := k.want(k.callContract("phone.provider.v1", "backfill", map[string]string{"from": "2026-08-01T00:00:00Z", "to": "2026-10-31T23:59:59Z"}), 200)
+	var out struct {
+		OK     bool
+		Error  map[string]any
+		Result struct{ Queued int }
+	}
+	k.decode(r, &out)
+	if !out.OK || out.Result.Queued != 2 {
+		t.Fatalf("backfill = %+v, want two queued", out)
+	}
+	windows := 0
+	for _, req := range k.fake.Requests() {
+		if req.Path != "/v2/phone/call_history" {
+			continue
+		}
+		windows++
+		from, err1 := time.Parse(time.DateOnly, req.Query.Get("from"))
+		to, err2 := time.Parse(time.DateOnly, req.Query.Get("to"))
+		if err1 != nil || err2 != nil || to.Sub(from) > 31*24*time.Hour {
+			t.Fatalf("call_history window %v", req.Query)
+		}
+	}
+	if windows < 3 {
+		t.Fatalf("%d call_history windows for three months", windows)
+	}
+	for {
+		did, err := k.server.ProcessNextInbox(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !did {
+			break
+		}
+	}
+	k.deliverAndWait(t, 2)
+	byID := map[string]map[string]any{}
+	for _, e := range k.cons.Events() {
+		data := e["data"].(map[string]any)
+		byID[fmt.Sprint(data["provider_call_id"])] = data
+	}
+	o := byID["call-out"]
+	if o == nil || o["direction"] != "outbound" || o["result"] != "no_answer" || o["external_number_raw"] != "+15555550100" ||
+		o["external_name"] != "Riley Placeholder" || o["provider_user_id"] != "zu_jordan_testwell" || o["provider_call_log_id"] != "log-out" {
+		t.Fatalf("outbound backfill event %v", o)
+	}
+	if byID["call-in"] == nil || byID["call-early"] != nil || len(byID) != 2 {
+		t.Fatalf("backfill events %v", byID)
 	}
 }
 
@@ -421,8 +484,8 @@ func TestArtifactsTranscriptsSummaryAndOutages(t *testing.T) {
 	assertTranscript(t, k.callContract("meetings.provider.v1", "transcript", map[string]string{"ref": "meeting-transcript:no-transcript"}).Body, false, "no transcript recording file")
 	for _, tc := range []struct{ contract, op, ref, path string }{
 		{"phone.provider.v1", "transcript", "recording:rec-outage", "/phone/recording_transcript/download/rec-outage"},
-		{"meetings.provider.v1", "transcript", "meeting-transcript:" + uuid, "/meetings/" + url.PathEscape(uuid) + "/recordings"},
-		{"meetings.provider.v1", "summary", "meeting-summary:" + uuid, "/meetings/" + url.PathEscape(uuid) + "/meeting_summary"},
+		{"meetings.provider.v1", "transcript", "meeting-transcript:" + uuid, "/meetings/" + fakezoom.EncodeURIComponent(uuid) + "/recordings"},
+		{"meetings.provider.v1", "summary", "meeting-summary:" + uuid, "/meetings/" + fakezoom.EncodeURIComponent(uuid) + "/meeting_summary"},
 	} {
 		for _, status := range []int{500, 401} {
 			k.fake.Fail(tc.path, status)
@@ -432,6 +495,47 @@ func TestArtifactsTranscriptsSummaryAndOutages(t *testing.T) {
 	}
 	if k.moduleCount(`SELECT count(*) FROM contract_request_ids`) != 0 {
 		t.Fatal("fetch results retained")
+	}
+}
+
+// Transcripts and summaries follow Unified: what Zoom doesn't have is a result,
+// not an error, and an AI Companion summary reads overview, labeled sections,
+// then next steps.
+func TestTranscriptsNotAvailableAndSummaryComposition(t *testing.T) {
+	k := installed(t)
+	k.stopWorker()
+	// No cloud recording at all: Zoom answers 404 (code 3301).
+	assertTranscript(t, k.want(k.callContract("meetings.provider.v1", "transcript", map[string]string{"ref": "meeting-transcript:never/recorded+=="}), 200).Body, false, "no transcript recording file")
+	// A phone recording transcript Zoom doesn't have yet stays pending for Doc Tender.
+	assertTranscript(t, k.want(k.callContract("phone.provider.v1", "transcript", map[string]string{"ref": "recording:rec-not-yet"}), 200).Body, false, "pending")
+	// A blank transcript download is not available.
+	k.fake.SetRecordingTranscript("rec-blank", "  \n")
+	assertTranscript(t, k.want(k.callContract("phone.provider.v1", "transcript", map[string]string{"ref": "recording:rec-blank"}), 200).Body, false, "pending")
+	// A voicemail marked ready with no words records no transcript.
+	k.fake.SetVoicemail("vm-blank", 2, "", "")
+	assertTranscript(t, k.want(k.callContract("phone.provider.v1", "transcript", map[string]string{"ref": "voicemail:vm-blank"}), 200).Body, false, "none")
+
+	uuid := "Zx9/Qr+St=="
+	k.fake.SetMeetingSummary(fakezoom.MeetingSummary{
+		MeetingUUID:     uuid,
+		SummaryOverview: "Jordan Testwell met Avery Sample about Sample v. Placeholder.",
+		SummaryDetails: []fakezoom.SummarySection{
+			{Label: "Deadlines", Summary: "Answer due in Testcounty."},
+			{Label: "Empty", Summary: " "},
+			{Summary: "Unlabeled note."},
+		},
+		NextSteps:      []string{"Send the engagement letter", " "},
+		SummaryContent: "Raw text used only when nothing structured exists.",
+	})
+	r := k.want(k.callContract("meetings.provider.v1", "summary", map[string]string{"ref": "meeting-summary:" + uuid}), 200)
+	var sum struct {
+		OK     bool
+		Result struct{ Text string }
+	}
+	k.decode(r, &sum)
+	want := "Jordan Testwell met Avery Sample about Sample v. Placeholder.\n\nDeadlines:\nAnswer due in Testcounty.\n\nUnlabeled note.\n\nNext steps:\n- Send the engagement letter"
+	if !sum.OK || sum.Result.Text != want {
+		t.Fatalf("summary text = %q, want %q", sum.Result.Text, want)
 	}
 }
 
@@ -452,6 +556,16 @@ func TestSettingsSaveAdminOnlyAndCredentialRefresh(t *testing.T) {
 	for _, scope := range zoom.AdminScopes {
 		if !strings.Contains(page.Body, scope) {
 			t.Fatalf("setup omits %s", scope)
+		}
+	}
+	// The page names the public path the core serves the hook on, every event
+	// to subscribe and the scopes those subscriptions need.
+	if !strings.Contains(page.Body, "<code>/hooks/phone-zoom/zoom</code>") {
+		t.Fatal("setup does not name the public webhook path")
+	}
+	for _, want := range append(append([]string{}, zoom.WebhookEvents...), zoom.EventScopes...) {
+		if !strings.Contains(page.Body, want) {
+			t.Fatalf("setup omits %s", want)
 		}
 	}
 	if !strings.Contains(page.Body, "<form") || !strings.Contains(page.Body, `action="/m/phone-zoom/api/settings"`) {

@@ -105,12 +105,14 @@ func (s *Server) setupData(r *http.Request, v viewer) (map[string]any, error) {
 	}
 	_ = v
 	return map[string]any{
-		"Scopes":     zoom.AdminScopes,
-		"WebhookURL": "Inbound webhook id zoom → path /hooks/zoom (paste the core URL for this module's zoom inbound webhook into the Zoom app)",
-		"Settings":   masked,
-		"HasAccount": settings["zoom_account_id"] != "",
-		"HasClient":  settings["zoom_client_id"] != "",
-		"HasSecret":  settings["zoom_client_secret"] != "",
-		"HasWebhook": settings["zoom_webhook_secret"] != "",
+		"Scopes":        zoom.AdminScopes,
+		"WebhookPath":   zoom.WebhookPath,
+		"WebhookEvents": zoom.WebhookEvents,
+		"EventScopes":   zoom.EventScopes,
+		"Settings":      masked,
+		"HasAccount":    settings["zoom_account_id"] != "",
+		"HasClient":     settings["zoom_client_id"] != "",
+		"HasSecret":     settings["zoom_client_secret"] != "",
+		"HasWebhook":    settings["zoom_webhook_secret"] != "",
 	}, nil
 }

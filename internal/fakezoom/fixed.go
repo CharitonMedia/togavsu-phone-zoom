@@ -1,5 +1,7 @@
 package fakezoom
 
+import "time"
+
 // Fixed numbers, spelled as arithmetic: the documents / matter-clock convention so
 // CheckSource can tell a fixed rule from a tunable. Used as scriptable defaults and
 // Zoom status codes the fake mirrors.
@@ -42,3 +44,9 @@ var zoomTranscriptDisabled = twelve*thousand + one
 
 // Default synthetic Zoom Phone number for Example Law fixtures.
 const syntheticCallerE164 = "+15555550100"
+
+// maxCallHistoryWindow is the widest from..to span call_history accepts (31 days).
+var maxCallHistoryWindow = time.Duration((three*ten+one)*(two*ten+four)*sixty*sixty) * time.Duration(thousand*thousand*thousand)
+
+// zoomInvalidParameter is Zoom's error code for an invalid request parameter.
+var zoomInvalidParameter = three * hundred

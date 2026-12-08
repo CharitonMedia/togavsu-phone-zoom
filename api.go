@@ -17,7 +17,7 @@ func (s *Server) setupAPI(w http.ResponseWriter, r *http.Request, v viewer) {
 }
 
 func (s *Server) scopesAPI(w http.ResponseWriter, _ *http.Request, _ viewer) {
-	writeJSON(w, http.StatusOK, map[string]any{"scopes": zoom.AdminScopes})
+	writeJSON(w, http.StatusOK, map[string]any{"scopes": zoom.AdminScopes, "event_scopes": zoom.EventScopes, "webhook_events": zoom.WebhookEvents, "webhook_path": zoom.WebhookPath})
 }
 
 func (s *Server) softphoneAPI(w http.ResponseWriter, _ *http.Request, _ viewer) {

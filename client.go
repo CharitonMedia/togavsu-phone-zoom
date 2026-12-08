@@ -157,7 +157,19 @@ func (s *Server) zoomDo(ctx context.Context, method, apiPath string, body []byte
 			continue
 		}
 		if resp.StatusCode == httpTooMany && attempt < maxHTTPRetries {
-			time.Sleep(time.Duration(one<<attempt) * second)
+			// Honor Retry-After, else back off exponentially (Unified's zoomFetch).
+			wait := time.Duration(one<<attempt) * second
+			if n, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && n > zero {
+				wait = time.Duration(n) * second
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, nil, ctx.Err()
+			case <-timer.C:
+			}
+			lastErr = &zoomAPIError{Status: resp.StatusCode, Body: raw}
 			continue
 		}
 		return resp, raw, nil
@@ -243,10 +255,15 @@ func (s *Server) GetRecordingTranscript(ctx context.Context, recordingID string)
 
 // CreateMeeting makes a Zoom meeting for the host and returns join_url and id.
 func (s *Server) CreateMeeting(ctx context.Context, hostUserID, topic, start string, durationMinutes int) (joinURL, meetingID string, err error) {
+	at, err := time.Parse(time.RFC3339, start)
+	if err != nil {
+		return "", "", errInput("start must be RFC 3339")
+	}
 	body := map[string]any{
-		"topic":      topic,
-		"type":       two, // scheduled
-		"start_time": start,
+		"topic": topic,
+		"type":  two, // scheduled
+		// Zoom reads yyyy-MM-ddTHH:mm:ssZ as GMT; an offset form is not one it lists.
+		"start_time": at.UTC().Format("2006-01-02T15:04:05Z"),
 		"duration":   durationMinutes,
 	}
 	var out struct {
@@ -263,53 +280,73 @@ func (s *Server) CreateMeeting(ctx context.Context, hostUserID, topic, start str
 	return out.JoinURL, strconv.FormatInt(id, ten), nil
 }
 
-// CallHistoryEntry is one Zoom Phone call_history row.
-type CallHistoryEntry struct {
-	ID           string `json:"id"`
-	CallID       string `json:"call_id"`
-	CallerNumber string `json:"caller_number"`
-	CalleeNumber string `json:"callee_number"`
-	CallerName   string `json:"caller_name"`
-	CalleeName   string `json:"callee_name"`
-	Direction    string `json:"direction"`
-	Result       string `json:"result"`
-	DateTime     string `json:"date_time"`
-	EndTime      string `json:"call_end_time"`
-	Duration     int    `json:"duration"`
-	UserID       string `json:"user_id"`
-	HasVoicemail bool   `json:"has_voicemail"`
+// ListCallHistory returns every call_history row whose start falls in [from, to].
+// Zoom takes plain yyyy-mm-dd dates (Unified's backfill, live-verified) and caps
+// one request at about a month, so the range is widened by a day on each side
+// (Zoom reads dates in the account's zone), asked for in windows of at most
+// callHistoryWindowDays, and filtered back to the exact instants. Rows keep
+// Zoom's own field names; zoom.CallHistoryEvent maps them.
+func (s *Server) ListCallHistory(ctx context.Context, from, to time.Time) ([]map[string]any, error) {
+	day := time.Duration(hoursPerDay)
+	first := from.UTC().Truncate(day).Add(-day)
+	last := to.UTC().Truncate(day).Add(day)
+	var rows []map[string]any
+	seenRow := map[string]bool{}
+	for start := first; !start.After(last); {
+		end := start.Add(time.Duration(callHistoryWindowDays-one) * day)
+		if end.After(last) {
+			end = last
+		}
+		q := url.Values{}
+		q.Set("from", start.Format(time.DateOnly))
+		q.Set("to", end.Format(time.DateOnly))
+		q.Set("page_size", strconv.Itoa(callHistoryPageSize))
+		seen := map[string]bool{}
+		for {
+			var out struct {
+				CallLogs []map[string]any `json:"call_logs"`
+				Next     string           `json:"next_page_token"`
+			}
+			if err := s.zoomJSON(ctx, http.MethodGet, "/phone/call_history?"+q.Encode(), nil, &out); err != nil {
+				return nil, err
+			}
+			for _, row := range out.CallLogs {
+				if !callHistoryInRange(row, from, to) {
+					continue
+				}
+				key := fmt.Sprint(row["call_id"], "\x00", row["id"])
+				if seenRow[key] {
+					continue
+				}
+				seenRow[key] = true
+				rows = append(rows, row)
+			}
+			if out.Next == "" {
+				break
+			}
+			if seen[out.Next] {
+				return nil, fmt.Errorf("Zoom repeated a pagination token")
+			}
+			seen[out.Next] = true
+			q.Set("next_page_token", out.Next)
+		}
+		start = end.Add(day)
+	}
+	return rows, nil
 }
 
-// ListCallHistory lists call history in [from, to] (RFC3339 or Zoom's accepted form).
-func (s *Server) ListCallHistory(ctx context.Context, from, to string) ([]CallHistoryEntry, error) {
-	q := url.Values{}
-	if from != "" {
-		q.Set("from", from)
+// callHistoryInRange keeps a row whose start is inside [from, to]; a row whose
+// start can't be read is kept, so a format change never drops a call.
+func callHistoryInRange(row map[string]any, from, to time.Time) bool {
+	raw, _ := row["start_time"].(string)
+	if raw == "" {
+		raw, _ = row["date_time"].(string)
 	}
-	if to != "" {
-		q.Set("to", to)
+	at, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return true
 	}
-	q.Set("page_size", strconv.Itoa(callHistoryPageSize))
-	var rows []CallHistoryEntry
-	seen := map[string]bool{}
-	for {
-		var out struct {
-			CallLogs []CallHistoryEntry `json:"call_logs"`
-			Next     string             `json:"next_page_token"`
-		}
-		if err := s.zoomJSON(ctx, http.MethodGet, "/phone/call_history?"+q.Encode(), nil, &out); err != nil {
-			return nil, err
-		}
-		rows = append(rows, out.CallLogs...)
-		if out.Next == "" {
-			return rows, nil
-		}
-		if seen[out.Next] {
-			return nil, fmt.Errorf("Zoom repeated a pagination token")
-		}
-		seen[out.Next] = true
-		q.Set("next_page_token", out.Next)
-	}
+	return !at.Before(from) && !at.After(to)
 }
 
 // ZoomUser is one account user row for staff mapping.
@@ -524,7 +561,7 @@ func (s *Server) downloadURL(ctx context.Context, rawURL string) (string, []byte
 }
 
 func (s *Server) downloadMeetingRecordingFile(ctx context.Context, meetingUUID, fileID string) (string, []byte, error) {
-	enc := url.PathEscape(url.PathEscape(meetingUUID))
+	enc := meetingPathUUID(meetingUUID)
 	var listing struct {
 		RecordingFiles []struct {
 			ID          string `json:"id"`
@@ -546,44 +583,78 @@ func (s *Server) downloadMeetingRecordingFile(ctx context.Context, meetingUUID, 
 	return "", nil, &operationError{Code: "expired", Message: "The meeting recording is no longer available."}
 }
 
-// GetMeetingSummary fetches AI Companion summary text for a meeting uuid.
+// meetingPathUUID double-encodes a meeting uuid for a path segment, exactly as
+// Unified's encodeURIComponent(encodeURIComponent(uuid)): Zoom answers 400
+// "Invalid meeting id" when a uuid holding '/' or '+' is encoded once.
+func meetingPathUUID(uuid string) string {
+	return encodeURIComponent(encodeURIComponent(uuid))
+}
+
+func encodeURIComponent(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
+// MeetingSummaryDetail is the AI Companion summary detail Zoom returns.
+type MeetingSummaryDetail struct {
+	SummaryOverview string `json:"summary_overview"`
+	SummaryDetails  []struct {
+		Label   string `json:"label"`
+		Summary string `json:"summary"`
+	} `json:"summary_details"`
+	NextSteps      []string `json:"next_steps"`
+	SummaryContent string   `json:"summary_content"`
+}
+
+// GetMeetingSummary fetches the AI Companion summary for a meeting uuid and
+// composes its text as Unified's composeMeetingSummaryBody does.
 func (s *Server) GetMeetingSummary(ctx context.Context, meetingUUID string) (string, error) {
-	enc := url.PathEscape(url.PathEscape(meetingUUID))
-	var sum struct {
-		SummaryOverview string              `json:"summary_overview"`
-		SummaryContent  string              `json:"summary_content"`
-		SummaryDetails  []map[string]string `json:"summary_details"`
-		NextSteps       []string            `json:"next_steps"`
-	}
+	enc := meetingPathUUID(meetingUUID)
+	var sum MeetingSummaryDetail
 	if err := s.zoomJSON(ctx, http.MethodGet, "/meetings/"+enc+"/meeting_summary", nil, &sum); err != nil {
 		return "", err
 	}
-	if sum.SummaryContent != "" {
-		return sum.SummaryContent, nil
+	return composeMeetingSummary(sum), nil
+}
+
+// composeMeetingSummary is the overview, then each labeled section, then the
+// next steps, joined by blank lines; the raw summary_content only when nothing
+// structured is present (Unified's composeMeetingSummaryBody).
+func composeMeetingSummary(d MeetingSummaryDetail) string {
+	var parts []string
+	if overview := strings.TrimSpace(d.SummaryOverview); overview != "" {
+		parts = append(parts, overview)
 	}
-	if sum.SummaryOverview != "" {
-		return sum.SummaryOverview, nil
-	}
-	var b strings.Builder
-	for _, d := range sum.SummaryDetails {
-		for k, v := range d {
-			b.WriteString(k)
-			b.WriteString(": ")
-			b.WriteString(v)
-			b.WriteByte('\n')
+	for _, section := range d.SummaryDetails {
+		label := strings.TrimSpace(section.Label)
+		text := strings.TrimSpace(section.Summary)
+		switch {
+		case text == "":
+		case label != "":
+			parts = append(parts, label+":\n"+text)
+		default:
+			parts = append(parts, text)
 		}
 	}
-	for _, n := range sum.NextSteps {
-		b.WriteString("- ")
-		b.WriteString(n)
-		b.WriteByte('\n')
+	var steps []string
+	for _, step := range d.NextSteps {
+		if step = strings.TrimSpace(step); step != "" {
+			steps = append(steps, "- "+step)
+		}
 	}
-	return strings.TrimSpace(b.String()), nil
+	if len(steps) > zero {
+		parts = append(parts, "Next steps:\n"+strings.Join(steps, "\n"))
+	}
+	if len(parts) == zero {
+		if content := strings.TrimSpace(d.SummaryContent); content != "" {
+			parts = append(parts, content)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
 // GetMeetingTranscript fetches a cloud-recording TRANSCRIPT for a meeting uuid.
 func (s *Server) GetMeetingTranscript(ctx context.Context, meetingUUID string) (text, contentType string, err error) {
-	enc := url.PathEscape(url.PathEscape(meetingUUID))
+	enc := meetingPathUUID(meetingUUID)
 	var listing struct {
 		RecordingFiles []struct {
 			FileType    string `json:"file_type"`

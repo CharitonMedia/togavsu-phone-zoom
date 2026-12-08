@@ -44,6 +44,10 @@ var zoomUsersPageSize = three * hundred
 // callHistoryPageSize is Zoom Phone call history's page size.
 var callHistoryPageSize = three * hundred
 
+// callHistoryWindowDays is the widest from..to window one call_history request
+// asks for; Zoom caps it at about a month (Unified runs month by month).
+var callHistoryWindowDays = three * ten
+
 // meetingSummariesPageSize is Zoom's meeting summaries list page size.
 var meetingSummariesPageSize = hundred
 

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Request is one recorded HTTP exchange against the fake.
@@ -27,22 +28,24 @@ type Request struct {
 	Body   []byte
 }
 
-// CallHistoryEntry is one Zoom Phone call_history row.
+// CallHistoryEntry is one row of GET /phone/call_history in the live shape
+// (Unified's backfill, live-verified): its field names differ from the
+// *_call_log_completed webhook (caller_did_number, call_result, start_time,
+// end_time, caller_user_id/callee_user_id).
 type CallHistoryEntry struct {
-	ID           string `json:"id"`
-	CallID       string `json:"call_id,omitempty"`
-	CallerNumber string `json:"caller_number,omitempty"`
-	CalleeNumber string `json:"callee_number,omitempty"`
-	CallerName   string `json:"caller_name,omitempty"`
-	CalleeName   string `json:"callee_name,omitempty"`
-	Direction    string `json:"direction,omitempty"`
-	Result       string `json:"result,omitempty"`
-	DateTime     string `json:"date_time,omitempty"`
-	EndTime      string `json:"call_end_time,omitempty"`
-	Duration     int    `json:"duration,omitempty"`
-	RecordingID  string `json:"recording_id,omitempty"`
-	HasVoicemail bool   `json:"has_voicemail,omitempty"`
-	UserID       string `json:"user_id,omitempty"`
+	ID              string `json:"id"`
+	CallID          string `json:"call_id,omitempty"`
+	Direction       string `json:"direction,omitempty"`
+	CallerDIDNumber string `json:"caller_did_number,omitempty"`
+	CalleeDIDNumber string `json:"callee_did_number,omitempty"`
+	CallerName      string `json:"caller_name,omitempty"`
+	CalleeName      string `json:"callee_name,omitempty"`
+	CallerUserID    string `json:"caller_user_id,omitempty"`
+	CalleeUserID    string `json:"callee_user_id,omitempty"`
+	CallResult      string `json:"call_result,omitempty"`
+	StartTime       string `json:"start_time,omitempty"`
+	EndTime         string `json:"end_time,omitempty"`
+	Duration        int    `json:"duration,omitempty"`
 }
 
 // Voicemail is scriptable per-id voice_mails detail state.
@@ -62,18 +65,24 @@ type Recording struct {
 
 // MeetingSummary is AI Companion summary detail / list item.
 type MeetingSummary struct {
-	MeetingUUID      string              `json:"meeting_uuid"`
-	MeetingID        int64               `json:"meeting_id,omitempty"`
-	MeetingTopic     string              `json:"meeting_topic,omitempty"`
-	MeetingHostID    string              `json:"meeting_host_id,omitempty"`
-	MeetingHostEmail string              `json:"meeting_host_email,omitempty"`
-	MeetingStartTime string              `json:"meeting_start_time,omitempty"`
-	MeetingEndTime   string              `json:"meeting_end_time,omitempty"`
-	SummaryTitle     string              `json:"summary_title,omitempty"`
-	SummaryOverview  string              `json:"summary_overview,omitempty"`
-	SummaryDetails   []map[string]string `json:"summary_details,omitempty"`
-	NextSteps        []string            `json:"next_steps,omitempty"`
-	SummaryContent   string              `json:"summary_content,omitempty"`
+	MeetingUUID      string           `json:"meeting_uuid"`
+	MeetingID        int64            `json:"meeting_id,omitempty"`
+	MeetingTopic     string           `json:"meeting_topic,omitempty"`
+	MeetingHostID    string           `json:"meeting_host_id,omitempty"`
+	MeetingHostEmail string           `json:"meeting_host_email,omitempty"`
+	MeetingStartTime string           `json:"meeting_start_time,omitempty"`
+	MeetingEndTime   string           `json:"meeting_end_time,omitempty"`
+	SummaryTitle     string           `json:"summary_title,omitempty"`
+	SummaryOverview  string           `json:"summary_overview,omitempty"`
+	SummaryDetails   []SummarySection `json:"summary_details,omitempty"`
+	NextSteps        []string         `json:"next_steps,omitempty"`
+	SummaryContent   string           `json:"summary_content,omitempty"`
+}
+
+// SummarySection is one labeled section of an AI Companion meeting summary.
+type SummarySection struct {
+	Label   string `json:"label,omitempty"`
+	Summary string `json:"summary,omitempty"`
 }
 
 // MeetingRecordingFile is one cloud recording file on a meeting.
@@ -119,6 +128,7 @@ type Server struct {
 	callHistoryPageSize int
 	failures            map[string]int
 	failOnce            map[string]int
+	retryAfter          map[string]string
 	audio               map[string][]byte // path after /v2 → bytes
 }
 
@@ -132,7 +142,7 @@ func Start(t testing.TB, config Config) *Server {
 	t.Helper()
 	s := &Server{
 		accessToken: uuid.NewString(),
-		failures:    map[string]int{}, failOnce: map[string]int{},
+		failures:    map[string]int{}, failOnce: map[string]int{}, retryAfter: map[string]string{},
 		tokenScope:  "phone:read:admin meeting:write:admin",
 		expiresIn:   config.TokenExpiresIn,
 		phoneUsers:  map[string]map[string]any{},
@@ -236,8 +246,8 @@ func (s *Server) SetMeeting(userID, joinURL, meetingID string) {
 func (s *Server) AddCallHistory(e CallHistoryEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e.CallerNumber == "" {
-		e.CallerNumber = syntheticCallerE164
+	if e.CallerDIDNumber == "" {
+		e.CallerDIDNumber = syntheticCallerE164
 	}
 	s.callHistory = append(s.callHistory, e)
 }
@@ -405,8 +415,12 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		failure = once
 		delete(s.failOnce, path)
 	}
+	retryAfter := s.retryAfter[path]
 	s.mu.Unlock()
 	if failure != zero {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
 		writeJSON(w, failure, map[string]any{"code": failure, "message": "Synthetic Zoom failure"})
 		return
 	}
@@ -436,8 +450,23 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		return
 
 	case r.Method == http.MethodGet && path == "/phone/call_history":
+		// Zoom takes plain yyyy-mm-dd dates (Unified, live-verified) and caps the
+		// window at about one month.
+		from, errFrom := time.Parse(time.DateOnly, r.URL.Query().Get("from"))
+		to, errTo := time.Parse(time.DateOnly, r.URL.Query().Get("to"))
+		if errFrom != nil || errTo != nil || to.Before(from) || to.Sub(from) > maxCallHistoryWindow {
+			writeJSON(w, httpBadRequest, map[string]any{"code": zoomInvalidParameter, "message": "Invalid date range."})
+			return
+		}
 		s.mu.Lock()
-		rows := append([]CallHistoryEntry(nil), s.callHistory...)
+		var rows []CallHistoryEntry
+		for _, row := range s.callHistory {
+			day, err := time.Parse(time.DateOnly, strings.SplitN(row.StartTime, "T", two)[zero])
+			if err == nil && (day.Before(from) || day.After(to)) {
+				continue
+			}
+			rows = append(rows, row)
+		}
 		s.mu.Unlock()
 		start, _ := strconv.Atoi(r.URL.Query().Get("next_page_token"))
 		size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
@@ -450,14 +479,14 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		if size <= zero {
 			size = len(rows)
 		}
+		if start < zero || start > len(rows) {
+			http.Error(w, "invalid page", httpBadRequest)
+			return
+		}
 		end := min(start+size, len(rows))
 		next := ""
 		if end < len(rows) {
 			next = strconv.Itoa(end)
-		}
-		if start < zero || start > len(rows) {
-			http.Error(w, "invalid page", httpBadRequest)
-			return
 		}
 		writeJSON(w, httpOK, map[string]any{"call_logs": rows[start:end], "page_size": size, "next_page_token": next, "total_records": len(rows)})
 		return
@@ -523,7 +552,11 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		return
 
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/meeting_summary"):
-		uuid := meetingUUIDFromPath(path, "/meeting_summary")
+		uuid, ok := meetingUUIDFromPath(path, "/meeting_summary")
+		if !ok {
+			writeJSON(w, httpBadRequest, map[string]any{"code": zoomInvalidParameter, "message": "Invalid meeting id."})
+			return
+		}
 		s.mu.Lock()
 		sum, ok := s.summaries[uuid]
 		s.mu.Unlock()
@@ -535,7 +568,11 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		return
 
 	case r.Method == http.MethodGet && strings.HasSuffix(path, "/recordings") && strings.HasPrefix(path, "/meetings/"):
-		uuid := meetingUUIDFromPath(path, "/recordings")
+		uuid, ok := meetingUUIDFromPath(path, "/recordings")
+		if !ok {
+			writeJSON(w, httpBadRequest, map[string]any{"code": zoomInvalidParameter, "message": "Invalid meeting id."})
+			return
+		}
 		s.mu.Lock()
 		files, ok := s.meetingRecs[uuid]
 		s.mu.Unlock()
@@ -595,20 +632,23 @@ func (s *Server) bearerOK(r *http.Request) bool {
 	return strings.TrimSpace(h[len(p):]) == s.accessToken
 }
 
-// meetingUUIDFromPath pulls the meeting uuid from /meetings/{uuid}/{suffix},
-// undoing one or two layers of URL encoding (Zoom requires double-encoding).
-func meetingUUIDFromPath(path, suffix string) string {
-	rest := strings.TrimPrefix(path, "/meetings/")
-	rest = strings.TrimSuffix(rest, suffix)
-	once, err := url.PathUnescape(rest)
-	if err != nil {
-		return rest
+// meetingUUIDFromPath pulls the meeting uuid from /meetings/{uuid}/{suffix}.
+// path is the request path after the server's own decoding, so a correctly
+// double-encoded uuid still reads as one encodeURIComponent layer here. Zoom
+// answers 400 "Invalid meeting id" to a uuid encoded once or with a bare '+'
+// (Unified recon 2026-06-19), so anything else is refused.
+func meetingUUIDFromPath(path, suffix string) (string, bool) {
+	once := strings.TrimSuffix(strings.TrimPrefix(path, "/meetings/"), suffix)
+	uuid, err := url.PathUnescape(once)
+	if err != nil || uuid == "" || EncodeURIComponent(uuid) != once {
+		return "", false
 	}
-	twice, err := url.PathUnescape(once)
-	if err != nil {
-		return once
-	}
-	return twice
+	return uuid, true
+}
+
+// EncodeURIComponent is JavaScript's encodeURIComponent for a meeting uuid.
+func EncodeURIComponent(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -636,4 +676,11 @@ func (s *Server) FailOnce(path string, status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failOnce[path] = status
+}
+
+// RetryAfter adds a Retry-After header (seconds) to scripted failures on path.
+func (s *Server) RetryAfter(path, seconds string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.retryAfter[path] = seconds
 }
