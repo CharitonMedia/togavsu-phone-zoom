@@ -35,3 +35,14 @@ func TestAdminScopes(t *testing.T) {
 		}
 	}
 }
+
+func TestWebhookEventsCoverEveryMappedEvent(t *testing.T) {
+	for _, event := range WebhookEvents {
+		if len(MapEvents(event, map[string]any{"payload": map[string]any{"object": map[string]any{"call_logs": []any{map[string]any{"call_id": "c"}}}}})) == 0 {
+			t.Errorf("subscribed event %s maps to nothing", event)
+		}
+	}
+	if len(WebhookEvents) != 9 || WebhookPath != "/hooks/phone-zoom/zoom" {
+		t.Fatalf("events %v path %s", WebhookEvents, WebhookPath)
+	}
+}

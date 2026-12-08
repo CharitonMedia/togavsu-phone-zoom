@@ -558,6 +558,16 @@ func TestSettingsSaveAdminOnlyAndCredentialRefresh(t *testing.T) {
 			t.Fatalf("setup omits %s", scope)
 		}
 	}
+	// The page names the public path the core serves the hook on, every event
+	// to subscribe and the scopes those subscriptions need.
+	if !strings.Contains(page.Body, "<code>/hooks/phone-zoom/zoom</code>") {
+		t.Fatal("setup does not name the public webhook path")
+	}
+	for _, want := range append(append([]string{}, zoom.WebhookEvents...), zoom.EventScopes...) {
+		if !strings.Contains(page.Body, want) {
+			t.Fatalf("setup omits %s", want)
+		}
+	}
 	if !strings.Contains(page.Body, "<form") || !strings.Contains(page.Body, `action="/m/phone-zoom/api/settings"`) {
 		t.Fatal("setup omits the settings save form")
 	}

@@ -34,7 +34,7 @@
 
 <section>
 <h2>Server-to-Server OAuth scopes</h2>
-<p class="note">Grant exactly these scopes on the Zoom app. Nothing more.</p>
+<p class="note">Grant exactly these scopes on the Zoom app, plus the webhook event scopes below. Nothing more.</p>
 <ul>
 {{range .Data.Scopes}}<li><code>{{.}}</code></li>{{end}}
 </ul>
@@ -42,7 +42,14 @@
 
 <section>
 <h2>Inbound webhook</h2>
-<p class="note">{{.Data.WebhookURL}}</p>
+<p class="note">In the Zoom app, set the event notification endpoint URL to your Togavsu web address followed by <code>{{.Data.WebhookPath}}</code>, and paste the app's secret token in the form below. Subscribe to these events:</p>
+<ul>
+{{range .Data.WebhookEvents}}<li><code>{{.}}</code></li>{{end}}
+</ul>
+<p class="note">The event subscriptions also need these read scopes:</p>
+<ul>
+{{range .Data.EventScopes}}<li><code>{{.}}</code></li>{{end}}
+</ul>
 </section>
 
 <section>
