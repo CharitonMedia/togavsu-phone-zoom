@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Request is one recorded HTTP exchange against the fake.
@@ -27,22 +28,24 @@ type Request struct {
 	Body   []byte
 }
 
-// CallHistoryEntry is one Zoom Phone call_history row.
+// CallHistoryEntry is one row of GET /phone/call_history in the live shape
+// (Unified's backfill, live-verified): its field names differ from the
+// *_call_log_completed webhook (caller_did_number, call_result, start_time,
+// end_time, caller_user_id/callee_user_id).
 type CallHistoryEntry struct {
-	ID           string `json:"id"`
-	CallID       string `json:"call_id,omitempty"`
-	CallerNumber string `json:"caller_number,omitempty"`
-	CalleeNumber string `json:"callee_number,omitempty"`
-	CallerName   string `json:"caller_name,omitempty"`
-	CalleeName   string `json:"callee_name,omitempty"`
-	Direction    string `json:"direction,omitempty"`
-	Result       string `json:"result,omitempty"`
-	DateTime     string `json:"date_time,omitempty"`
-	EndTime      string `json:"call_end_time,omitempty"`
-	Duration     int    `json:"duration,omitempty"`
-	RecordingID  string `json:"recording_id,omitempty"`
-	HasVoicemail bool   `json:"has_voicemail,omitempty"`
-	UserID       string `json:"user_id,omitempty"`
+	ID              string `json:"id"`
+	CallID          string `json:"call_id,omitempty"`
+	Direction       string `json:"direction,omitempty"`
+	CallerDIDNumber string `json:"caller_did_number,omitempty"`
+	CalleeDIDNumber string `json:"callee_did_number,omitempty"`
+	CallerName      string `json:"caller_name,omitempty"`
+	CalleeName      string `json:"callee_name,omitempty"`
+	CallerUserID    string `json:"caller_user_id,omitempty"`
+	CalleeUserID    string `json:"callee_user_id,omitempty"`
+	CallResult      string `json:"call_result,omitempty"`
+	StartTime       string `json:"start_time,omitempty"`
+	EndTime         string `json:"end_time,omitempty"`
+	Duration        int    `json:"duration,omitempty"`
 }
 
 // Voicemail is scriptable per-id voice_mails detail state.
@@ -236,8 +239,8 @@ func (s *Server) SetMeeting(userID, joinURL, meetingID string) {
 func (s *Server) AddCallHistory(e CallHistoryEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e.CallerNumber == "" {
-		e.CallerNumber = syntheticCallerE164
+	if e.CallerDIDNumber == "" {
+		e.CallerDIDNumber = syntheticCallerE164
 	}
 	s.callHistory = append(s.callHistory, e)
 }
@@ -436,8 +439,23 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		return
 
 	case r.Method == http.MethodGet && path == "/phone/call_history":
+		// Zoom takes plain yyyy-mm-dd dates (Unified, live-verified) and caps the
+		// window at about one month.
+		from, errFrom := time.Parse(time.DateOnly, r.URL.Query().Get("from"))
+		to, errTo := time.Parse(time.DateOnly, r.URL.Query().Get("to"))
+		if errFrom != nil || errTo != nil || to.Before(from) || to.Sub(from) > maxCallHistoryWindow {
+			writeJSON(w, httpBadRequest, map[string]any{"code": zoomInvalidParameter, "message": "Invalid date range."})
+			return
+		}
 		s.mu.Lock()
-		rows := append([]CallHistoryEntry(nil), s.callHistory...)
+		var rows []CallHistoryEntry
+		for _, row := range s.callHistory {
+			day, err := time.Parse(time.DateOnly, strings.SplitN(row.StartTime, "T", two)[zero])
+			if err == nil && (day.Before(from) || day.After(to)) {
+				continue
+			}
+			rows = append(rows, row)
+		}
 		s.mu.Unlock()
 		start, _ := strconv.Atoi(r.URL.Query().Get("next_page_token"))
 		size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
@@ -450,14 +468,14 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		if size <= zero {
 			size = len(rows)
 		}
+		if start < zero || start > len(rows) {
+			http.Error(w, "invalid page", httpBadRequest)
+			return
+		}
 		end := min(start+size, len(rows))
 		next := ""
 		if end < len(rows) {
 			next = strconv.Itoa(end)
-		}
-		if start < zero || start > len(rows) {
-			http.Error(w, "invalid page", httpBadRequest)
-			return
 		}
 		writeJSON(w, httpOK, map[string]any{"call_logs": rows[start:end], "page_size": size, "next_page_token": next, "total_records": len(rows)})
 		return

@@ -67,20 +67,33 @@ func TestUsersAndPhoneUser(t *testing.T) {
 func TestCallHistoryAndRecordings(t *testing.T) {
 	s := Start(t, Config{TokenExpiresIn: 3600})
 	s.AddCallHistory(CallHistoryEntry{
-		ID: "ch-1", CallID: "call-1", Direction: "inbound", Result: "Call connected",
-		CalleeNumber: "+15555550101", Duration: sixty,
+		ID: "ch-1", CallID: "call-1", Direction: "inbound", CallResult: "Call connected",
+		CalleeDIDNumber: "+15555550101", StartTime: "2026-11-19T14:00:00Z", Duration: sixty,
 	})
+	s.AddCallHistory(CallHistoryEntry{ID: "ch-2", CallID: "call-2", StartTime: "2026-12-25T14:00:00Z"})
 	s.AddRecording(Recording{ID: "rec-1", CallID: "call-1"})
 	c := s.Client()
 	tok := token(t, s, c)
 
-	hist := getJSON(t, c, tok, s.URL+"/v2/phone/call_history")
+	for _, bad := range []string{"", "?from=2026-11-19T00:00:00Z&to=2026-11-20T00:00:00Z", "?from=2026-10-01&to=2026-11-20"} {
+		req, _ := http.NewRequest(http.MethodGet, s.URL+"/v2/phone/call_history"+bad, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != httpBadRequest {
+			t.Fatalf("call_history%s = %d, want 400", bad, res.StatusCode)
+		}
+	}
+	hist := getJSON(t, c, tok, s.URL+"/v2/phone/call_history?from=2026-11-01&to=2026-11-30")
 	logs, _ := hist["call_logs"].([]any)
 	if len(logs) != one {
 		t.Fatalf("call_history %#v", hist)
 	}
 	row, _ := logs[zero].(map[string]any)
-	if row["caller_number"] != syntheticCallerE164 {
+	if row["caller_did_number"] != syntheticCallerE164 || row["call_result"] != "Call connected" {
 		t.Fatalf("caller_number %#v", row)
 	}
 

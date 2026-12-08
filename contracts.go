@@ -338,36 +338,15 @@ func (s *Server) contractPhoneBackfill(w http.ResponseWriter, r *http.Request) {
 		if err != nil || to.Before(from) {
 			return nil, errInput("to must be RFC 3339 and no earlier than from")
 		}
-		rows, err := s.ListCallHistory(r.Context(), in.From, in.To)
+		rows, err := s.ListCallHistory(r.Context(), from, to)
 		if err != nil {
 			return nil, err
 		}
 		queued := zero
 		for _, row := range rows {
-			direction := row.Direction
-			if direction != "inbound" && direction != "outbound" && direction != "internal" {
-				direction = "inbound"
-			}
-			outbound := direction == "outbound"
-			number, name := row.CallerNumber, row.CallerName
-			if outbound {
-				number, name = row.CalleeNumber, row.CalleeName
-			}
-			data := map[string]any{
-				"provider":             zoom.ProviderID,
-				"source_event":         "backfill",
-				"provider_call_id":     firstNonEmpty(row.CallID, row.ID),
-				"provider_call_log_id": nullEmpty(row.ID),
-				"provider_user_id":     row.UserID,
-				"direction":            direction,
-				"result":               zoom.MapResult(row.Result),
-				"external_number_raw":  nullEmpty(number),
-				"external_name":        nullEmpty(name),
-				"started_at":           nullEmpty(row.DateTime),
-				"ended_at":             nullEmpty(row.EndTime),
-				"duration_seconds":     row.Duration,
-				"has_voicemail":        row.HasVoicemail,
-				"backfilled":           true,
+			data, ok := zoom.CallHistoryEvent(row)
+			if !ok {
+				continue
 			}
 			raw, err := json.Marshal(data)
 			if err != nil {

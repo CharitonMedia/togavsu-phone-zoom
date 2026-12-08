@@ -386,3 +386,45 @@ func ArtifactURLs(event string, full map[string]any) map[string]string {
 	}
 	return out
 }
+
+// CallHistoryEvent maps one GET /phone/call_history row to call.completed data,
+// as Unified's backfill does (live-verified): call_history names its fields
+// caller_did_number, callee_did_number, call_result, start_time, end_time and
+// caller_user_id/callee_user_id. The webhook spellings (caller_number, result,
+// date_time, call_end_time, user_id) are accepted as fallbacks. A row with no
+// call_id is skipped, because call_id is the upsert key.
+func CallHistoryEvent(row map[string]any) (map[string]any, bool) {
+	callID := asString(row["call_id"])
+	if callID == "" {
+		return nil, false
+	}
+	direction := asString(row["direction"])
+	if direction != "inbound" && direction != "outbound" && direction != "internal" {
+		direction = "inbound"
+	}
+	outbound := direction == "outbound"
+	number := firstString(row, "caller_did_number", "caller_number")
+	name := asString(row["caller_name"])
+	userID := firstString(row, "callee_user_id", "user_id")
+	if outbound {
+		number = firstString(row, "callee_did_number", "callee_number")
+		name = asString(row["callee_name"])
+		userID = firstString(row, "caller_user_id", "user_id")
+	}
+	return map[string]any{
+		"provider":             ProviderID,
+		"source_event":         "backfill",
+		"provider_call_id":     callID,
+		"provider_call_log_id": nullIfEmpty(firstString(row, "id", "call_log_id")),
+		"provider_user_id":     userID,
+		"direction":            direction,
+		"result":               MapResult(firstString(row, "call_result", "result")),
+		"external_number_raw":  nullString(number),
+		"external_name":        nullIfEmpty(name),
+		"started_at":           nullString(firstString(row, "start_time", "date_time")),
+		"ended_at":             nullString(firstString(row, "end_time", "call_end_time")),
+		"duration_seconds":     asInt(row["duration"]),
+		"has_voicemail":        row["has_voicemail"] == true,
+		"backfilled":           true,
+	}, true
+}

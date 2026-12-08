@@ -318,3 +318,27 @@ func TestMapUnmapped(t *testing.T) {
 		}
 	}
 }
+
+func TestCallHistoryEventLiveFieldsAndVariants(t *testing.T) {
+	live, ok := CallHistoryEvent(map[string]any{
+		"id": "log-1", "call_id": "call-1", "direction": "inbound", "call_result": "Call connected",
+		"caller_did_number": "+15555550100", "caller_name": "Avery Sample", "callee_user_id": "zu_jordan_testwell",
+		"start_time": "2026-06-01T14:00:00Z", "end_time": "2026-06-01T14:01:00Z", "duration": float64(60),
+	})
+	if !ok || live["external_number_raw"] != "+15555550100" || live["result"] != "connected" || live["provider_user_id"] != "zu_jordan_testwell" ||
+		live["started_at"] != "2026-06-01T14:00:00Z" || live["ended_at"] != "2026-06-01T14:01:00Z" || live["duration_seconds"] != 60 ||
+		live["backfilled"] != true || live["source_event"] != "backfill" || live["provider_call_log_id"] != "log-1" {
+		t.Fatalf("live call_history row = %v", live)
+	}
+	webhook, ok := CallHistoryEvent(map[string]any{
+		"call_id": "call-2", "direction": "outbound", "result": "Busy", "callee_number": "+15555550102",
+		"callee_name": "Riley Placeholder", "user_id": "zu_jordan_testwell", "date_time": "2026-06-02T14:00:00Z",
+	})
+	if !ok || webhook["external_number_raw"] != "+15555550102" || webhook["result"] != "busy" || webhook["provider_user_id"] != "zu_jordan_testwell" ||
+		webhook["started_at"] != "2026-06-02T14:00:00Z" || webhook["external_name"] != "Riley Placeholder" || webhook["provider_call_log_id"] != nil {
+		t.Fatalf("webhook-spelled row = %v", webhook)
+	}
+	if _, ok := CallHistoryEvent(map[string]any{"id": "log-3"}); ok {
+		t.Fatal("a row with no call_id was mapped")
+	}
+}

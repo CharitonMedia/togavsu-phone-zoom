@@ -263,53 +263,73 @@ func (s *Server) CreateMeeting(ctx context.Context, hostUserID, topic, start str
 	return out.JoinURL, strconv.FormatInt(id, ten), nil
 }
 
-// CallHistoryEntry is one Zoom Phone call_history row.
-type CallHistoryEntry struct {
-	ID           string `json:"id"`
-	CallID       string `json:"call_id"`
-	CallerNumber string `json:"caller_number"`
-	CalleeNumber string `json:"callee_number"`
-	CallerName   string `json:"caller_name"`
-	CalleeName   string `json:"callee_name"`
-	Direction    string `json:"direction"`
-	Result       string `json:"result"`
-	DateTime     string `json:"date_time"`
-	EndTime      string `json:"call_end_time"`
-	Duration     int    `json:"duration"`
-	UserID       string `json:"user_id"`
-	HasVoicemail bool   `json:"has_voicemail"`
+// ListCallHistory returns every call_history row whose start falls in [from, to].
+// Zoom takes plain yyyy-mm-dd dates (Unified's backfill, live-verified) and caps
+// one request at about a month, so the range is widened by a day on each side
+// (Zoom reads dates in the account's zone), asked for in windows of at most
+// callHistoryWindowDays, and filtered back to the exact instants. Rows keep
+// Zoom's own field names; zoom.CallHistoryEvent maps them.
+func (s *Server) ListCallHistory(ctx context.Context, from, to time.Time) ([]map[string]any, error) {
+	day := time.Duration(hoursPerDay)
+	first := from.UTC().Truncate(day).Add(-day)
+	last := to.UTC().Truncate(day).Add(day)
+	var rows []map[string]any
+	seenRow := map[string]bool{}
+	for start := first; !start.After(last); {
+		end := start.Add(time.Duration(callHistoryWindowDays-one) * day)
+		if end.After(last) {
+			end = last
+		}
+		q := url.Values{}
+		q.Set("from", start.Format(time.DateOnly))
+		q.Set("to", end.Format(time.DateOnly))
+		q.Set("page_size", strconv.Itoa(callHistoryPageSize))
+		seen := map[string]bool{}
+		for {
+			var out struct {
+				CallLogs []map[string]any `json:"call_logs"`
+				Next     string           `json:"next_page_token"`
+			}
+			if err := s.zoomJSON(ctx, http.MethodGet, "/phone/call_history?"+q.Encode(), nil, &out); err != nil {
+				return nil, err
+			}
+			for _, row := range out.CallLogs {
+				if !callHistoryInRange(row, from, to) {
+					continue
+				}
+				key := fmt.Sprint(row["call_id"], "\x00", row["id"])
+				if seenRow[key] {
+					continue
+				}
+				seenRow[key] = true
+				rows = append(rows, row)
+			}
+			if out.Next == "" {
+				break
+			}
+			if seen[out.Next] {
+				return nil, fmt.Errorf("Zoom repeated a pagination token")
+			}
+			seen[out.Next] = true
+			q.Set("next_page_token", out.Next)
+		}
+		start = end.Add(day)
+	}
+	return rows, nil
 }
 
-// ListCallHistory lists call history in [from, to] (RFC3339 or Zoom's accepted form).
-func (s *Server) ListCallHistory(ctx context.Context, from, to string) ([]CallHistoryEntry, error) {
-	q := url.Values{}
-	if from != "" {
-		q.Set("from", from)
+// callHistoryInRange keeps a row whose start is inside [from, to]; a row whose
+// start can't be read is kept, so a format change never drops a call.
+func callHistoryInRange(row map[string]any, from, to time.Time) bool {
+	raw, _ := row["start_time"].(string)
+	if raw == "" {
+		raw, _ = row["date_time"].(string)
 	}
-	if to != "" {
-		q.Set("to", to)
+	at, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return true
 	}
-	q.Set("page_size", strconv.Itoa(callHistoryPageSize))
-	var rows []CallHistoryEntry
-	seen := map[string]bool{}
-	for {
-		var out struct {
-			CallLogs []CallHistoryEntry `json:"call_logs"`
-			Next     string             `json:"next_page_token"`
-		}
-		if err := s.zoomJSON(ctx, http.MethodGet, "/phone/call_history?"+q.Encode(), nil, &out); err != nil {
-			return nil, err
-		}
-		rows = append(rows, out.CallLogs...)
-		if out.Next == "" {
-			return rows, nil
-		}
-		if seen[out.Next] {
-			return nil, fmt.Errorf("Zoom repeated a pagination token")
-		}
-		seen[out.Next] = true
-		q.Set("next_page_token", out.Next)
-	}
+	return !at.Before(from) && !at.After(to)
 }
 
 // ZoomUser is one account user row for staff mapping.

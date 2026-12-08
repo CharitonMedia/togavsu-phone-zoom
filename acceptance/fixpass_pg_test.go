@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"html"
 	"net/http"
 	"net/url"
@@ -279,7 +280,7 @@ func TestPaginatedBackfillRetriesWithoutLoss(t *testing.T) {
 	k.stopWorker()
 	k.fake.SetCallHistoryPageSize(1)
 	for _, id := range []string{"call-1", "call-2"} {
-		k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-" + id, CallID: id, Direction: "inbound", Result: "Call connected", DateTime: "2026-11-19T14:00:00Z", EndTime: "2026-11-19T14:01:00Z", Duration: 60, UserID: "zu_jordan_testwell"})
+		k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-" + id, CallID: id, Direction: "inbound", CallResult: "Call connected", CallerName: "Avery Sample", StartTime: "2026-11-19T14:00:00Z", EndTime: "2026-11-19T14:01:00Z", Duration: 60, CalleeUserID: "zu_jordan_testwell"})
 	}
 	r := k.want(k.callContract("phone.provider.v1", "backfill", map[string]string{"from": "2026-11-19T00:00:00Z", "to": "2026-11-20T00:00:00Z"}), 200)
 	var out struct {
@@ -310,7 +311,9 @@ func TestPaginatedBackfillRetriesWithoutLoss(t *testing.T) {
 	}
 	for _, e := range k.cons.Events() {
 		data := e["data"].(map[string]any)
-		if data["backfilled"] != true || data["ended_at"] != "2026-11-19T14:01:00Z" {
+		if data["backfilled"] != true || data["ended_at"] != "2026-11-19T14:01:00Z" || data["started_at"] != "2026-11-19T14:00:00Z" ||
+			data["result"] != "connected" || data["external_number_raw"] != "+15555550100" || data["external_name"] != "Avery Sample" ||
+			data["provider_user_id"] != "zu_jordan_testwell" || data["duration_seconds"] != float64(60) {
 			t.Fatalf("incorrect backfill event: %v", data)
 		}
 	}
@@ -325,6 +328,66 @@ func TestPaginatedBackfillRetriesWithoutLoss(t *testing.T) {
 	}
 	if pages != 2 {
 		t.Fatalf("%d pages", pages)
+	}
+}
+
+// Backfill over a range longer than Zoom's one-month call_history window asks in
+// date windows, keeps only calls inside the exact range, and maps the live
+// call_history field names (outbound uses the callee number and caller user).
+func TestBackfillLongRangeUsesDateWindowsAndLiveFields(t *testing.T) {
+	k := installed(t)
+	k.stopWorker()
+	k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-out", CallID: "call-out", Direction: "outbound", CallResult: "No Answer", CallerDIDNumber: "+15555550101", CalleeDIDNumber: "+15555550100", CalleeName: "Riley Placeholder", CallerUserID: "zu_jordan_testwell", StartTime: "2026-08-15T15:00:00Z", EndTime: "2026-08-15T15:00:30Z", Duration: 30})
+	k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-in", CallID: "call-in", Direction: "inbound", CallResult: "Call connected", CalleeUserID: "zu_jordan_testwell", StartTime: "2026-10-20T15:00:00Z", Duration: 90})
+	k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-early", CallID: "call-early", Direction: "inbound", CallResult: "Call connected", StartTime: "2026-07-31T23:00:00Z"})
+	k.fake.AddCallHistory(fakezoom.CallHistoryEntry{ID: "log-nocallid", Direction: "inbound", StartTime: "2026-09-01T15:00:00Z"})
+	r := k.want(k.callContract("phone.provider.v1", "backfill", map[string]string{"from": "2026-08-01T00:00:00Z", "to": "2026-10-31T23:59:59Z"}), 200)
+	var out struct {
+		OK     bool
+		Error  map[string]any
+		Result struct{ Queued int }
+	}
+	k.decode(r, &out)
+	if !out.OK || out.Result.Queued != 2 {
+		t.Fatalf("backfill = %+v, want two queued", out)
+	}
+	windows := 0
+	for _, req := range k.fake.Requests() {
+		if req.Path != "/v2/phone/call_history" {
+			continue
+		}
+		windows++
+		from, err1 := time.Parse(time.DateOnly, req.Query.Get("from"))
+		to, err2 := time.Parse(time.DateOnly, req.Query.Get("to"))
+		if err1 != nil || err2 != nil || to.Sub(from) > 31*24*time.Hour {
+			t.Fatalf("call_history window %v", req.Query)
+		}
+	}
+	if windows < 3 {
+		t.Fatalf("%d call_history windows for three months", windows)
+	}
+	for {
+		did, err := k.server.ProcessNextInbox(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !did {
+			break
+		}
+	}
+	k.deliverAndWait(t, 2)
+	byID := map[string]map[string]any{}
+	for _, e := range k.cons.Events() {
+		data := e["data"].(map[string]any)
+		byID[fmt.Sprint(data["provider_call_id"])] = data
+	}
+	o := byID["call-out"]
+	if o == nil || o["direction"] != "outbound" || o["result"] != "no_answer" || o["external_number_raw"] != "+15555550100" ||
+		o["external_name"] != "Riley Placeholder" || o["provider_user_id"] != "zu_jordan_testwell" || o["provider_call_log_id"] != "log-out" {
+		t.Fatalf("outbound backfill event %v", o)
+	}
+	if byID["call-in"] == nil || byID["call-early"] != nil || len(byID) != 2 {
+		t.Fatalf("backfill events %v", byID)
 	}
 }
 
