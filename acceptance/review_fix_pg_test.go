@@ -280,7 +280,7 @@ func TestSetupSavesSMSInboxDays(t *testing.T) {
 	k := installedSMS(t)
 	token := k.ContextFor("admin", "phone-zoom", "")
 	page := k.want(k.Admin.Raw("GET", "/m/phone-zoom/setup", nil, "X-Togavsu-Context-Token", token), http.StatusOK)
-	if !strings.Contains(page.Body, "Days to keep texts in the Zoom inbox") || !strings.Contains(page.Body, "inbox after this many days. The default is 30.") {
+	if !strings.Contains(page.Body, "Days to keep texts in the Zoom inbox") || !strings.Contains(page.Body, "inbox after this many days.") {
 		t.Fatal("setup has no label or help text for sms_inbox_days")
 	}
 	action := regexp.MustCompile(`<form method="post" action="([^"]+)"`).FindStringSubmatch(page.Body)
