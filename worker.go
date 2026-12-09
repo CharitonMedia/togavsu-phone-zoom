@@ -48,15 +48,40 @@ func (s *Server) RunWorker(ctx context.Context) {
 		s.c.Log.Printf("phone-zoom: worker interval: %v", err)
 		return
 	}
+	smsInterval, err := settingSeconds(defaults, "sms_process_seconds")
+	if err != nil {
+		s.c.Log.Printf("phone-zoom: worker interval: %v", err)
+		return
+	}
+	// untilFull counts down to the next full pass (calls, meetings, transcripts),
+	// which runs on inbox_retry_seconds as before. Between full passes the text
+	// processor works only SMS rows, every sms_process_seconds (PRD 9.2).
+	untilFull := time.Duration(zero)
 	for ctx.Err() == nil {
 		settings, err := s.loadSettingsMap(ctx)
 		if err == nil {
-			var nextInterval time.Duration
+			var nextInterval, nextSMS time.Duration
 			nextInterval, err = settingSeconds(settings, "inbox_retry_seconds")
 			if err == nil {
-				interval = nextInterval
+				nextSMS, err = settingSeconds(settings, "sms_process_seconds")
+			}
+			if err == nil && untilFull > time.Duration(zero) {
+				smsInterval = nextSMS
 				for ctx.Err() == nil {
-					did, processErr := s.processNextInbox(ctx, settings)
+					did, processErr := s.processNextInbox(ctx, settings, true)
+					if processErr != nil {
+						s.c.Log.Printf("phone-zoom: text inbox worker: %v", processErr)
+						break
+					}
+					if !did {
+						break
+					}
+				}
+			} else if err == nil {
+				interval, smsInterval = nextInterval, nextSMS
+				untilFull = interval
+				for ctx.Err() == nil {
+					did, processErr := s.processNextInbox(ctx, settings, false)
 					if processErr != nil {
 						s.c.Log.Printf("phone-zoom: inbox worker: %v", processErr)
 						break
@@ -76,8 +101,11 @@ func (s *Server) RunWorker(ctx context.Context) {
 					}
 				}
 				if s.c.DB != nil {
-					if _, e := s.c.DB.ExecContext(ctx, `DELETE FROM contract_request_ids WHERE created_at<$1`, s.now().Add(-time.Duration(contractRequestRetentionDays)*hoursPerDay)); e != nil && ctx.Err() == nil {
+					if e := s.purgeContractAnswers(ctx); e != nil && ctx.Err() == nil {
 						s.c.Log.Printf("phone-zoom: receipt cleanup: %v", e)
+					}
+					if _, e := s.purgeSMSInbox(ctx, settings); e != nil && ctx.Err() == nil {
+						s.c.Log.Printf("phone-zoom: text inbox cleanup: %v", e)
 					}
 				}
 			}
@@ -85,14 +113,80 @@ func (s *Server) RunWorker(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			s.c.Log.Printf("phone-zoom: worker settings: %v", err)
 		}
-		timer := time.NewTimer(interval)
+		// After a failed read untilFull stays at or below zero, so the next wake
+		// retries the full pass.
+		wait := min(interval, smsInterval)
+		if untilFull > time.Duration(zero) {
+			wait = min(untilFull, smsInterval)
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
 		}
+		untilFull -= wait
 	}
+}
+
+// PurgeSMSInbox deletes text rows older than sms_inbox_days, as the full pass does.
+func (s *Server) PurgeSMSInbox(ctx context.Context) (int, error) {
+	settings, err := s.loadSettingsMap(ctx)
+	if err != nil {
+		return zero, err
+	}
+	return s.purgeSMSInbox(ctx, settings)
+}
+
+// purgeSMSInbox deletes text rows (bodies and phone numbers) received more than
+// sms_inbox_days ago, with the Zoom attachment addresses they brought. Call
+// rows keep their own handling.
+func (s *Server) purgeSMSInbox(ctx context.Context, settings map[string]string) (int, error) {
+	days, err := strconv.Atoi(settings["sms_inbox_days"])
+	if err != nil || days < one {
+		return zero, fmt.Errorf("invalid sms_inbox_days")
+	}
+	if s.c.DB == nil {
+		return zero, fmt.Errorf("module database unavailable")
+	}
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return zero, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `DELETE FROM webhook_inbox WHERE starts_with(event_name,'phone.sms_') AND received_at<$1 RETURNING event_name,payload`, s.now().Add(-time.Duration(days)*hoursPerDay))
+	if err != nil {
+		return zero, err
+	}
+	var refs []string
+	purged := zero
+	for rows.Next() {
+		var event string
+		var raw []byte
+		if err := rows.Scan(&event, &raw); err != nil {
+			rows.Close()
+			return zero, err
+		}
+		purged++
+		var full map[string]any
+		if json.Unmarshal(raw, &full) != nil {
+			continue
+		}
+		for ref := range zoom.SMSAttachmentURLs(event, full) {
+			refs = append(refs, ref)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return zero, err
+	}
+	rows.Close()
+	for _, ref := range refs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM artifact_locations WHERE ref=$1`, ref); err != nil {
+			return zero, err
+		}
+	}
+	return purged, tx.Commit()
 }
 
 // ProcessNextInbox claims one due row with SKIP LOCKED. Successful pushes are
@@ -102,10 +196,19 @@ func (s *Server) ProcessNextInbox(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return s.processNextInbox(ctx, settings)
+	return s.processNextInbox(ctx, settings, false)
 }
 
-func (s *Server) processNextInbox(ctx context.Context, settings map[string]string) (bool, error) {
+// ProcessNextSMS claims one due text row only, as the 15-second processor does.
+func (s *Server) ProcessNextSMS(ctx context.Context) (bool, error) {
+	settings, err := s.loadSettingsMap(ctx)
+	if err != nil {
+		return false, err
+	}
+	return s.processNextInbox(ctx, settings, true)
+}
+
+func (s *Server) processNextInbox(ctx context.Context, settings map[string]string, smsOnly bool) (bool, error) {
 	ctx = context.WithValue(ctx, settingsSnapshotKey{}, settings)
 	retry, err := settingSeconds(settings, "inbox_retry_seconds")
 	if err != nil {
@@ -127,7 +230,11 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 	var raw []byte
 	var backfilled bool
 	var delivered int
-	err = tx.QueryRowContext(ctx, `SELECT id,event_name,payload,backfilled,delivered_count FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`, s.now()).Scan(&id, &event, &raw, &backfilled, &delivered)
+	query := `SELECT id,event_name,payload,backfilled,delivered_count FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
+	if smsOnly {
+		query = `SELECT id,event_name,payload,backfilled,delivered_count FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 AND starts_with(event_name,'phone.sms_') ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
+	}
+	err = tx.QueryRowContext(ctx, query, s.now()).Scan(&id, &event, &raw, &backfilled, &delivered)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -140,18 +247,53 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 	if err := dec.Decode(&full); err != nil {
 		return false, err
 	}
+	sms := zoom.IsSMSEvent(event)
 	events := zoom.MapEvents(event, full)
+	locations := zoom.ArtifactURLs(event, full)
+	var pushErr error
+	failDetail := "Core event delivery failed; retry scheduled."
+	if sms {
+		// A group text lists outside numbers beside the firm's; the firm's
+		// SMS-enabled numbers pick out which one it came in on.
+		var isFirm func(string) bool
+		if zoom.GroupText(event, full) {
+			numbers, err := s.SMSNumbers(ctx)
+			if err != nil {
+				pushErr = fmt.Errorf("listing the firm's texting numbers: %w", err)
+				failDetail = "Zoom's texting numbers couldn't be read; retry scheduled."
+			}
+			firm := map[string]bool{}
+			for _, n := range numbers {
+				firm[n.E164] = true
+			}
+			isFirm = func(e164 string) bool { return firm[e164] }
+		}
+		events = zoom.MapSMSEventsFor(event, full, isFirm)
+		locations = zoom.SMSAttachmentURLs(event, full)
+		if pushErr != nil {
+			events = nil
+		}
+	}
 	if backfilled {
 		events = []zoom.ContractEvent{{Type: "call.completed", Data: full}}
 	}
-	for ref, location := range zoom.ArtifactURLs(event, full) {
+	for ref, location := range locations {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO artifact_locations(ref,download_url)VALUES($1,$2) ON CONFLICT(ref) DO UPDATE SET download_url=EXCLUDED.download_url`, ref, location); err != nil {
 			return false, err
 		}
 	}
-	var pushErr error
-	for delivered < len(events) {
+	for pushErr == nil && delivered < len(events) {
 		ev := events[delivered]
+		if sms {
+			// The id comes from Zoom's message id, so a message Zoom delivers twice
+			// is one event at the core and at texting (MOD-ZSM-02).
+			eventID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(ID+":sms:"+ev.Key)).String()
+			if pushErr = s.pushBindingEvent(ctx, zoom.SMSContract, ev.Type, ev.Data, eventID); pushErr != nil {
+				break
+			}
+			delivered++
+			continue
+		}
 		contract := phoneContract
 		if strings.HasPrefix(ev.Type, "meeting.") {
 			contract = meetingsContract
@@ -178,7 +320,7 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 	if pushErr != nil {
 		status = "failed"
 		retries = one
-		detail = "Core event delivery failed; retry scheduled."
+		detail = failDetail
 		processed = nil
 		s.c.Log.Printf("phone-zoom: contract push: %v", pushErr)
 	}

@@ -33,9 +33,9 @@ func (s *Server) routes() []route {
 	rs := []route{
 		{Method: "GET", Path: "/setup", Summary: "Zoom setup tab", Admin: true, Page: true, h: s.setupPage},
 		{Method: "GET", Path: "/api/setup", Summary: "Setup state: scopes, webhook URL hint, settings (secrets masked)", Admin: true, h: s.setupAPI},
-		{Method: "POST", Path: "/api/settings", Summary: "Save Zoom credentials and inbox/transcript retry intervals", Admin: true, h: s.saveSettings},
+		{Method: "POST", Path: "/api/settings", Summary: "Save Zoom credentials, the inbox, text and transcript intervals, and the days texts stay in the inbox", Admin: true, h: s.saveSettings},
 		{Method: "GET", Path: "/api/softphone", Summary: "Softphone descriptor (embed URL, origin, messages)", h: s.softphoneAPI},
-		{Method: "GET", Path: "/api/scopes", Summary: "Required Zoom S2S admin scopes", Admin: true, h: s.scopesAPI},
+		{Method: "GET", Path: "/api/scopes", Summary: "Required Zoom S2S admin scopes, call and SMS", Admin: true, h: s.scopesAPI},
 	}
 	for i := range rs {
 		rs[i].handler = s.guard(rs[i].Admin, rs[i].h)
@@ -105,14 +105,17 @@ func (s *Server) setupData(r *http.Request, v viewer) (map[string]any, error) {
 	}
 	_ = v
 	return map[string]any{
-		"Scopes":        zoom.AdminScopes,
-		"WebhookPath":   zoom.WebhookPath,
-		"WebhookEvents": zoom.WebhookEvents,
-		"EventScopes":   zoom.EventScopes,
-		"Settings":      masked,
-		"HasAccount":    settings["zoom_account_id"] != "",
-		"HasClient":     settings["zoom_client_id"] != "",
-		"HasSecret":     settings["zoom_client_secret"] != "",
-		"HasWebhook":    settings["zoom_webhook_secret"] != "",
+		"Scopes":         zoom.AdminScopes,
+		"WebhookPath":    zoom.WebhookPath,
+		"WebhookEvents":  zoom.WebhookEvents,
+		"EventScopes":    zoom.EventScopes,
+		"SMSScopes":      zoom.SMSScopes,
+		"SMSEvents":      zoom.SMSWebhookEvents,
+		"SMSEventScopes": zoom.SMSEventScopes,
+		"Settings":       masked,
+		"HasAccount":     settings["zoom_account_id"] != "",
+		"HasClient":      settings["zoom_client_id"] != "",
+		"HasSecret":      settings["zoom_client_secret"] != "",
+		"HasWebhook":     settings["zoom_webhook_secret"] != "",
 	}, nil
 }

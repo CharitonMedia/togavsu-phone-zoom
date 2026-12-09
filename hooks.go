@@ -65,6 +65,11 @@ func (s *Server) zoomHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// MOD-ZSM-02: a text event that fails the check is refused and stored nowhere.
+	if !ok && zoom.IsSMSEvent(event) {
+		http.Error(w, "Invalid Zoom signature or timestamp", http.StatusUnauthorized)
+		return
+	}
 	if _, err := s.insertInbox(r.Context(), event, raw, ok, reason, false); err != nil {
 		s.c.Log.Printf("phone-zoom: inbox insert failed: %v", err)
 		http.Error(w, "Unable to store the webhook", http.StatusInternalServerError)
@@ -110,7 +115,7 @@ func zoomObjectID(full map[string]any) string {
 	if obj == nil {
 		return ""
 	}
-	for _, k := range []string{"id", "uuid", "call_id", "recording_id"} {
+	for _, k := range []string{"id", "uuid", "call_id", "recording_id", "message_id"} {
 		if v := obj[k]; v != nil {
 			return strings.TrimSpace(stringify(v))
 		}

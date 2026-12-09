@@ -48,6 +48,13 @@ var callHistoryPageSize = three * hundred
 // asks for; Zoom caps it at about a month (Unified runs month by month).
 var callHistoryWindowDays = three * ten
 
+// phoneNumbersPageSize is the largest page Zoom's phone numbers list takes.
+var phoneNumbersPageSize = hundred
+
+// zoomSMSAttachmentMaxBytes is the largest file this module hands Zoom in one
+// text (20 MiB); a bigger one is refused as too_large with the limit named.
+var zoomSMSAttachmentMaxBytes = twenty * (one << twenty)
+
 // meetingSummariesPageSize is Zoom's meeting summaries list page size.
 var meetingSummariesPageSize = hundred
 
@@ -68,15 +75,17 @@ var float64Bits = two << five
 
 // httpStatusOK and friends, named for handlers.
 var (
-	httpOK           = two * hundred
-	httpCreated      = two*hundred + one
-	httpNoContent    = two*hundred + four
-	httpBadRequest   = four * hundred
-	httpUnauthorized = four*hundred + one
-	httpForbidden    = four*hundred + three
-	httpNotFound     = four*hundred + four
-	httpTooMany      = four*hundred + two*ten + nine
-	httpServerErr    = five * hundred
+	httpOK            = two * hundred
+	httpCreated       = two*hundred + one
+	httpNoContent     = two*hundred + four
+	httpBadRequest    = four * hundred
+	httpUnauthorized  = four*hundred + one
+	httpForbidden     = four*hundred + three
+	httpNotFound      = four*hundred + four
+	httpConflict      = four*hundred + nine
+	httpUnprocessable = four*hundred + two*ten + two
+	httpTooMany       = four*hundred + two*ten + nine
+	httpServerErr     = five * hundred
 )
 
 // Zoom Phone voicemail transcription.status values (live recon).

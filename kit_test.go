@@ -53,7 +53,7 @@ func TestPackageCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pkg.Manifest.ID != ID || pkg.Manifest.Version != Version || len(ms) != 1 {
+	if pkg.Manifest.ID != ID || pkg.Manifest.Version != Version || len(ms) != migrationFiles(t) {
 		t.Fatalf("checked %s %s with %d migrations", pkg.Manifest.ID, pkg.Manifest.Version, len(ms))
 	}
 	entries, err := modulekit.ParsePending(f[modulekit.PendingFile])
@@ -77,7 +77,7 @@ func TestBuildSignVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ms, err := modulekit.CheckPackage(raw); err != nil || len(ms) != 1 {
+	if _, ms, err := modulekit.CheckPackage(raw); err != nil || len(ms) != migrationFiles(t) {
 		t.Fatalf("check package: %d migrations, %v", len(ms), err)
 	}
 	pub, priv, err := ed25519.GenerateKey(nil)
@@ -89,7 +89,7 @@ func TestBuildSignVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	v, ms, err := modulekit.VerifyFile(signed, []modulekit.TrustedKey{modulekit.Trust(pub)})
-	if err != nil || v.ModuleID != ID || len(ms) != 1 {
+	if err != nil || v.ModuleID != ID || len(ms) != migrationFiles(t) {
 		t.Fatalf("verify: %s %d %v", v.ModuleID, len(ms), err)
 	}
 	other, _, _ := ed25519.GenerateKey(nil)
@@ -122,4 +122,20 @@ func TestCheckSource(t *testing.T) {
 	if modulekit.CheckSource(dir) == nil {
 		t.Fatal("the check passed an environment read")
 	}
+}
+
+// migrationFiles counts package/migrations, so the checks above follow new migrations.
+func migrationFiles(t *testing.T) int {
+	t.Helper()
+	f, err := Files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for name := range f {
+		if strings.HasPrefix(name, "migrations/") {
+			n++
+		}
+	}
+	return n
 }

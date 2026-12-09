@@ -17,16 +17,61 @@ import (
 type contractEnvelope struct {
 	RequestID string          `json:"request_id"`
 	Input     json.RawMessage `json:"input"`
+	// Sender is the consumer's module id from the verified v2 signature. Stored
+	// answers are keyed to it, never to anything inside the body.
+	Sender string `json:"-"`
 }
 
+// Contract headers the core's broker sets on every forwarded call.
+const (
+	contractHeader          = "X-Togavsu-Contract"
+	contractOperationHeader = "X-Togavsu-Contract-Operation"
+	contractConsumerHeader  = "X-Togavsu-Contract-Consumer"
+	coreSenderID            = "core"
+	contractPathPrefix      = "/contracts/"
+)
+
+// contractAreas maps the first path segment under /contracts/ to the contract the
+// path serves, as package/togavsu-module.yaml declares it.
+var contractAreas = map[string]string{
+	"phone":    phoneContract,
+	"meetings": meetingsContract,
+	"sms":      zoom.SMSContract,
+}
+
+// pathContract reads the contract and operation a /contracts/{area}/{op} path serves.
+func pathContract(path string) (string, string, bool) {
+	area, op, ok := strings.Cut(strings.TrimPrefix(path, contractPathPrefix), "/")
+	contract, known := contractAreas[area]
+	if !ok || !known || op == "" || strings.Contains(op, "/") || !strings.HasPrefix(path, contractPathPrefix) {
+		return "", "", false
+	}
+	return contract, op, true
+}
+
+// readContract checks a brokered call the way the contract rules require of every
+// provider: both signatures through modulekit.VerifyWebhookSender, the sender equal
+// to the consumer header, never the core, and the contract and operation headers
+// equal to the path served. Any failure is 401 with no effect.
 func (s *Server) readContract(w http.ResponseWriter, r *http.Request) (contractEnvelope, []byte, bool) {
 	raw, err := readBounded(r.Body, int64(maxBodyBytes))
 	if err != nil {
 		writeJSON(w, httpOK, contractErr("invalid_input", "unreadable body"))
 		return contractEnvelope{}, nil, false
 	}
-	if err := modulekit.VerifyWebhookHeaders(s.c.WebhookSecret, r.Header, raw, s.now(), webhookSkew); err != nil {
+	sender, err := modulekit.VerifyWebhookSender(s.c.WebhookSecret, r.Header, raw, s.now(), webhookSkew)
+	if err != nil {
 		writeJSON(w, httpUnauthorized, map[string]string{"code": "bad_signature", "message": "the contract signature does not verify"})
+		return contractEnvelope{}, nil, false
+	}
+	contract, op, known := pathContract(r.URL.Path)
+	switch {
+	case sender == coreSenderID,
+		!singleHeader(r.Header, contractConsumerHeader, sender),
+		!known,
+		!singleHeader(r.Header, contractHeader, contract),
+		!singleHeader(r.Header, contractOperationHeader, op):
+		writeJSON(w, httpUnauthorized, map[string]string{"code": "bad_contract_headers", "message": "the contract headers don't match this call"})
 		return contractEnvelope{}, nil, false
 	}
 	var env contractEnvelope
@@ -34,7 +79,14 @@ func (s *Server) readContract(w http.ResponseWriter, r *http.Request) (contractE
 		writeJSON(w, httpOK, contractErr("invalid_input", "the request is not readable"))
 		return contractEnvelope{}, nil, false
 	}
+	env.Sender = sender
 	return env, raw, true
+}
+
+// singleHeader reports whether h carries name exactly once, equal to want.
+func singleHeader(h http.Header, name, want string) bool {
+	v := h.Values(name)
+	return len(v) == one && v[zero] == want && want != ""
 }
 
 func contractOK(result any) map[string]any {
@@ -73,17 +125,21 @@ func (s *Server) contractResult(result any, err error) map[string]any {
 // Only side effects are retained. A transaction claims the key before running;
 // concurrent inserts wait for its result rather than repeating the side effect.
 func (s *Server) withIdempotency(ctx context.Context, operation string, env contractEnvelope, run func() (any, error)) map[string]any {
-	if operation != "meetings/create_meeting_link" && operation != "phone/backfill" {
+	if operation != "meetings/create_meeting_link" && operation != "phone/backfill" && operation != "sms/send" {
 		result, err := run()
 		return s.contractResult(result, err)
 	}
 	if _, err := uuid.Parse(env.RequestID); err != nil {
 		return contractErr("invalid_input", "request_id must be a UUID")
 	}
+	if env.Sender == "" {
+		// readContract always sets the verified sender; never store an unkeyed answer.
+		return contractErr("unavailable", "The contract call has no verified sender.")
+	}
 	if s.c.DB == nil {
 		return contractErr("unavailable", "The module database is unavailable.")
 	}
-	if _, err := s.c.DB.ExecContext(ctx, `DELETE FROM contract_request_ids WHERE created_at < $1`, s.now().Add(-time.Duration(contractRequestRetentionDays)*hoursPerDay)); err != nil {
+	if err := s.purgeContractAnswers(ctx); err != nil {
 		return s.contractResult(nil, err)
 	}
 	tx, err := s.c.DB.BeginTx(ctx, nil)
@@ -91,7 +147,7 @@ func (s *Server) withIdempotency(ctx context.Context, operation string, env cont
 		return s.contractResult(nil, err)
 	}
 	defer tx.Rollback()
-	claim, err := tx.ExecContext(ctx, `INSERT INTO contract_request_ids(request_id,operation,result,created_at) VALUES($1,$2,NULL,$3) ON CONFLICT(request_id) DO NOTHING`, env.RequestID, operation, s.now())
+	claim, err := tx.ExecContext(ctx, `INSERT INTO contract_answers(sender,request_id,operation,result,created_at) VALUES($1,$2,$3,NULL,$4) ON CONFLICT(sender,request_id) DO NOTHING`, env.Sender, env.RequestID, operation, s.now())
 	if err != nil {
 		return s.contractResult(nil, err)
 	}
@@ -102,7 +158,7 @@ func (s *Server) withIdempotency(ctx context.Context, operation string, env cont
 	if n == int64(zero) {
 		var stored []byte
 		var previous string
-		if err := tx.QueryRowContext(ctx, `SELECT operation,result FROM contract_request_ids WHERE request_id=$1`, env.RequestID).Scan(&previous, &stored); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT operation,result FROM contract_answers WHERE sender=$1 AND request_id=$2`, env.Sender, env.RequestID).Scan(&previous, &stored); err != nil {
 			return s.contractResult(nil, err)
 		}
 		if previous != operation {
@@ -123,13 +179,26 @@ func (s *Server) withIdempotency(ctx context.Context, operation string, env cont
 	if err != nil {
 		return s.contractResult(nil, err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE contract_request_ids SET result=$2::jsonb WHERE request_id=$1`, env.RequestID, string(raw)); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE contract_answers SET result=$3::jsonb WHERE sender=$1 AND request_id=$2`, env.Sender, env.RequestID, string(raw)); err != nil {
 		return s.contractResult(nil, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return s.contractResult(nil, err)
 	}
 	return out
+}
+
+// purgeContractAnswers drops stored answers past the retention, in the current
+// table and in contract_request_ids, which held them before they were keyed to
+// the sender, and the send outage notes that go with them.
+func (s *Server) purgeContractAnswers(ctx context.Context) error {
+	cutoff := s.now().Add(-time.Duration(contractRequestRetentionDays) * hoursPerDay)
+	for _, q := range []string{`DELETE FROM contract_answers WHERE created_at < $1`, `DELETE FROM contract_request_ids WHERE created_at < $1`, `DELETE FROM sms_send_outages WHERE created_at < $1`} {
+		if _, err := s.c.DB.ExecContext(ctx, q, cutoff); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) contractPhoneArtifact(w http.ResponseWriter, r *http.Request) {

@@ -1,7 +1,8 @@
-# Zoom: connects Zoom Phone and Zoom Meetings to the phone module (docs/SPEC.md §10).
+# Zoom: connects Zoom Phone and Zoom Meetings to the phone module (docs/SPEC.md §10)
+# and Zoom Phone texting to the texting module (docs/SPEC.md §9, batch 3).
 id: phone-zoom
 name: Zoom
-version: "1.0.0"
+version: "1.1.0"
 author: Chariton Media
 homepage: https://github.com/CharitonMedia/togavsu-phone-zoom
 license: Same as Togavsu
@@ -23,11 +24,11 @@ network:
     reason: Download recordings, transcripts and voicemail from Zoom subdomains.
 permissions:
   - scope: contracts:provide
-    reason: Provide phone.provider.v1 and meetings.provider.v1 to the phone module.
+    reason: Provide phone.provider.v1 and meetings.provider.v1 to the phone module, and sms.provider.v1 to the texting module.
   - scope: settings:read
-    reason: Read the Zoom account id, client id, secrets and inbox/transcript retry intervals.
+    reason: Read the Zoom account id, client id, secrets, the inbox, text and transcript intervals, and how long texts stay in the inbox.
   - scope: module_settings:write
-    reason: Save this module’s Zoom credentials and retry intervals with an admin viewer.
+    reason: Save this module’s Zoom credentials and intervals with an admin viewer.
   - scope: events:read
     reason: Hear core lifecycle events the module may need to react to.
 inbound_webhooks:
@@ -62,6 +63,15 @@ provides:
         path: /contracts/meetings/create_meeting_link
       - name: staff_mapping
         path: /contracts/meetings/staff_mapping
+  - contract: sms.provider.v1
+    many: true
+    operations:
+      - name: numbers
+        path: /contracts/sms/numbers
+      - name: send
+        path: /contracts/sms/send
+      - name: media
+        path: /contracts/sms/media
 tabs:
   - id: setup
     title: Zoom setup
@@ -86,7 +96,7 @@ help:
 
         **Where it is:** sidebar, Communications, **Zoom**. The setup tab lists the required scopes and inbound webhook guidance. Enter the Server-to-Server OAuth account id, client id and secret, webhook secret token, and retry intervals in the setup form. Only administrators can save these settings; secret fields stay blank and blank submissions preserve existing secrets.
 
-        In the Zoom app, set the event notification endpoint to your Togavsu web address followed by `/hooks/phone-zoom/zoom`, and subscribe to the events and event scopes the setup tab lists. Every screen action is also a JSON endpoint under `/m/phone-zoom/api/`, described at `/m/phone-zoom/api/openapi.json`. GET `/m/phone-zoom/api/setup` shows masked settings; GET `/m/phone-zoom/api/scopes` lists scopes; GET `/m/phone-zoom/api/softphone` returns the descriptor. POST `/m/phone-zoom/api/settings` saves settings through the core’s own-settings endpoint with the admin viewer context. Form saves return to setup; failures render an error page. Retry settings inbox_retry_seconds (default 30) and transcript_retry_seconds (default 60) are positive whole seconds.
+        In the Zoom app, set the event notification endpoint to your Togavsu web address followed by `/hooks/phone-zoom/zoom`, and subscribe to the events and event scopes the setup tab lists. Every screen action is also a JSON endpoint under `/m/phone-zoom/api/`, described at `/m/phone-zoom/api/openapi.json`. GET `/m/phone-zoom/api/setup` shows masked settings; GET `/m/phone-zoom/api/scopes` lists scopes; GET `/m/phone-zoom/api/softphone` returns the descriptor. POST `/m/phone-zoom/api/settings` saves settings through the core’s own-settings endpoint with the admin viewer context. Form saves return to setup; failures render an error page. Retry settings inbox_retry_seconds (default 30) and transcript_retry_seconds (default 60), and the text processing interval sms_process_seconds (default 15), are positive whole seconds.
     - id: softphone
       title: Softphone
       keywords: [softphone, smart embed, dial]
@@ -99,6 +109,18 @@ help:
       covers: [/modules/phone-zoom/tabs/setup]
       body: |
         Every setup action has a JSON endpoint under `/m/phone-zoom/api/`. See `/m/phone-zoom/api/openapi.json`.
+    - id: texting
+      title: Zoom texting
+      keywords: [zoom, sms, text, texting, mms, 10dlc]
+      covers: [/modules/phone-zoom/tabs/setup]
+      body: |
+        Zoom Phone texting for the texting module, through sms.provider.v1 on the same Zoom app you set up for calls. Install the texting module and link it to Zoom on the Modules tab.
+
+        **Numbers:** texting can send from each Zoom Phone number that has SMS turned on and is assigned to a user, a call queue or a shared line group. A user's number sends as that user; a call queue or shared line number is shared.
+
+        **Setup:** the setup tab lists the SMS scopes beside the call scopes and the SMS events to subscribe (phone.sms_received, phone.sms_sent and phone.sms_sent_failed) on the same event notification endpoint. Texts arrive there, pass the same signature check and wait in the same inbox. A text event with a bad signature is refused and not stored. The text processor works the inbox every sms_process_seconds (default 15). Texts, their numbers and Zoom's attachment addresses stay in the module's inbox for sms_inbox_days (default 30) and are then deleted; the texting module keeps its own copy.
+
+        **Registration:** Zoom needs business texting (10DLC) registration in your Zoom admin. If Zoom refuses a text for that reason, texting gets a failed status with Zoom's error and the text isn't sent again.
 settings:
   - key: zoom_account_id
     label: Zoom account id
@@ -126,3 +148,11 @@ settings:
     label: Voicemail transcript retry interval in seconds
     type: int
     default: "60"
+  - key: sms_process_seconds
+    label: Text processing interval in seconds
+    type: int
+    default: "15"
+  - key: sms_inbox_days
+    label: Days to keep texts in the Zoom inbox
+    type: int
+    default: "30"

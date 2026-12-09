@@ -22,7 +22,7 @@ import (
 const ID = "phone-zoom"
 
 // Version is the module version from the manifest.
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 // Prefix is where the core serves the module's pages.
 const Prefix = "/m/" + ID
@@ -67,6 +67,10 @@ type Config struct {
 	// DownloadOrigins replaces the production HTTPS zoom.us domain allowlist in tests.
 	// Each entry is an exact origin; loopback HTTP origins are for the local fake.
 	DownloadOrigins []string
+	// ShareOrigin is where CORE-44 file share links are read. Empty uses Core: a
+	// share link names the firm's public domain, but the module reads its path
+	// from the core's own address and never contacts another host.
+	ShareOrigin string
 	// SoftphoneEmbedURL overrides the Smart Embed descriptor in local tests.
 	SoftphoneEmbedURL string
 
@@ -139,6 +143,9 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /contracts/meetings/summary", s.contractMeetingsSummary)
 	m.HandleFunc("POST /contracts/meetings/create_meeting_link", s.contractMeetingsCreateLink)
 	m.HandleFunc("POST /contracts/meetings/staff_mapping", s.contractMeetingsStaffMapping)
+	m.HandleFunc("POST /contracts/sms/numbers", s.contractSMSNumbers)
+	m.HandleFunc("POST /contracts/sms/send", s.contractSMSSend)
+	m.HandleFunc("POST /contracts/sms/media", s.contractSMSMedia)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") })
 	m.HandleFunc("GET /static/{name}", s.static)
 	return m

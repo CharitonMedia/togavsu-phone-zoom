@@ -130,6 +130,13 @@ type Server struct {
 	failOnce            map[string]int
 	retryAfter          map[string]string
 	audio               map[string][]byte // path after /v2 → bytes
+	contentTypes        map[string]string // path after /v2 → Content-Type, else audio/wav
+
+	phoneNumbers         []PhoneNumber
+	phoneNumbersPageSize int
+	smsRefusals          map[string]smsRefusal // sender number → scripted refusal
+	sentSMS              []SentSMS
+	smsAttempts          int
 }
 
 // Config supplies fake protocol responses from each test.
@@ -143,16 +150,18 @@ func Start(t testing.TB, config Config) *Server {
 	s := &Server{
 		accessToken: uuid.NewString(),
 		failures:    map[string]int{}, failOnce: map[string]int{}, retryAfter: map[string]string{},
-		tokenScope:  "phone:read:admin meeting:write:admin",
-		expiresIn:   config.TokenExpiresIn,
-		phoneUsers:  map[string]map[string]any{},
-		voicemails:  map[string]Voicemail{},
-		refuseTX:    map[string]int{},
-		transcripts: map[string]string{},
-		summaries:   map[string]MeetingSummary{},
-		meetingRecs: map[string][]MeetingRecordingFile{},
-		creates:     map[string]meetingCreate{},
-		audio:       map[string][]byte{},
+		tokenScope:   "phone:read:admin meeting:write:admin",
+		expiresIn:    config.TokenExpiresIn,
+		phoneUsers:   map[string]map[string]any{},
+		voicemails:   map[string]Voicemail{},
+		refuseTX:     map[string]int{},
+		transcripts:  map[string]string{},
+		summaries:    map[string]MeetingSummary{},
+		meetingRecs:  map[string][]MeetingRecordingFile{},
+		creates:      map[string]meetingCreate{},
+		audio:        map[string][]byte{},
+		contentTypes: map[string]string{},
+		smsRefusals:  map[string]smsRefusal{},
 		users: []map[string]any{
 			{
 				"id":           "zu_jordan_testwell",
@@ -601,15 +610,27 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, path string, 
 		})
 		return
 
+	case r.Method == http.MethodGet && path == "/phone/numbers":
+		s.handlePhoneNumbers(w, r)
+		return
+
+	case r.Method == http.MethodPost && path == "/phone/sms/messages":
+		s.handleSendSMS(w, body)
+		return
+
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/download/"):
 		s.mu.Lock()
 		b, ok := s.audio[path]
+		ct := s.contentTypes[path]
 		s.mu.Unlock()
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", "audio/wav")
+		if ct == "" {
+			ct = "audio/wav"
+		}
+		w.Header().Set("Content-Type", ct)
 		w.WriteHeader(httpOK)
 		_, _ = w.Write(b)
 		return
