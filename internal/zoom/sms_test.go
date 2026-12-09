@@ -119,3 +119,44 @@ func TestSMSScopesAndEvents(t *testing.T) {
 		}
 	}
 }
+
+// MOD-ZSM-02 (review P2): in a group text the first recipient may be another
+// outside number. provider_number_id is the recipient that is a firm SMS number,
+// else the session owner's, else the first.
+func TestGroupTextPicksTheFirmNumber(t *testing.T) {
+	obj := func(owner map[string]any, members ...map[string]any) map[string]any {
+		list := make([]any, 0, len(members))
+		for _, m := range members {
+			list = append(list, m)
+		}
+		return wrap("phone.sms_received", map[string]any{
+			"message_id": "msg-group", "sender": map[string]any{"phone_number": "+15555550100"},
+			"to_members": list, "owner": owner,
+		})
+	}
+	outside := map[string]any{"phone_number": "+15555550107"}
+	firmUser := map[string]any{"id": "zu_jordan_testwell", "phone_number": "+15555550101"}
+	queue := map[string]any{"phone_number": "+15555550103"}
+	firm := func(n string) bool { return n == "+15555550101" || n == "+15555550103" }
+	for _, tc := range []struct {
+		name   string
+		full   map[string]any
+		isFirm func(string) bool
+		want   string
+	}{
+		{"firm number listed second", obj(map[string]any{"type": "callQueue", "id": "cq_front_desk"}, outside, queue), firm, "+15555550103"},
+		{"owner's entry without the number list", obj(map[string]any{"type": "user", "id": "zu_jordan_testwell"}, outside, firmUser), nil, "+15555550101"},
+		{"no match falls back to the first", obj(map[string]any{"type": "user"}, outside, queue), func(string) bool { return false }, "+15555550107"},
+	} {
+		if !GroupText("phone.sms_received", tc.full) {
+			t.Fatalf("%s: not read as a group text", tc.name)
+		}
+		d := MapSMSEventsFor("phone.sms_received", tc.full, tc.isFirm)[0].Data
+		if d["provider_number_id"] != tc.want || d["to_e164"] != tc.want {
+			t.Errorf("%s: provider_number_id %v, want %s", tc.name, d["provider_number_id"], tc.want)
+		}
+	}
+	if GroupText("phone.sms_received", obj(nil, queue)) {
+		t.Error("a one-recipient text read as a group text")
+	}
+}

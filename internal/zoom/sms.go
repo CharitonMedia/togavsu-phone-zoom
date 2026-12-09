@@ -68,6 +68,23 @@ func SMSAttachmentURLs(event string, full map[string]any) map[string]string {
 // sms.provider.v1 events. Key is the stable identity of the event, so the same
 // message delivered twice by Zoom makes one contract event.
 func MapSMSEvents(event string, full map[string]any) []ContractEvent {
+	return MapSMSEventsFor(event, full, nil)
+}
+
+// GroupText reports an inbound text with more than one recipient, where the
+// firm's number has to be picked out from the others.
+func GroupText(event string, full map[string]any) bool {
+	if event != "phone.sms_received" {
+		return false
+	}
+	members, _ := payloadObject(full)["to_members"].([]any)
+	return len(members) > one
+}
+
+// MapSMSEventsFor is MapSMSEvents with isFirm naming the firm's SMS-enabled
+// numbers, so a group text's provider_number_id is the firm's number and not
+// whichever recipient Zoom listed first. isFirm may be nil.
+func MapSMSEventsFor(event string, full map[string]any, isFirm func(string) bool) []ContractEvent {
 	obj := payloadObject(full)
 	switch event {
 	case "phone.sms_received":
@@ -82,7 +99,7 @@ func MapSMSEvents(event string, full map[string]any) []ContractEvent {
 				refs = append(refs, SMSAttachmentRefPrefix+aid)
 			}
 		}
-		to := firmNumber(obj)
+		to := firmNumber(obj, isFirm)
 		return []ContractEvent{{Type: SMSEventReceived, Key: "received:" + id, Data: map[string]any{
 			"provider":            ProviderID,
 			"provider_message_id": id,
@@ -178,18 +195,40 @@ func smsAttachments(obj map[string]any) []map[string]any {
 	return out
 }
 
-// firmNumber is the firm's number an inbound text went to: the first recipient
-// with a phone number, else the owner's SMS number.
-func firmNumber(obj map[string]any) string {
+// firmNumber is the firm's number an inbound text went to. In a group text the
+// first recipient may be another outside number, so it takes, in order: the
+// recipient that is one of the firm's SMS-enabled numbers, the recipient that is
+// the session's owner, the first recipient with a number, then the owner's number.
+func firmNumber(obj map[string]any, isFirm func(string) bool) string {
+	owner, _ := obj["owner"].(map[string]any)
+	ownerID := strings.TrimSpace(asString(owner["id"]))
 	members, _ := obj["to_members"].([]any)
+	var numbers, ids []string
 	for _, raw := range members {
 		if m, ok := raw.(map[string]any); ok {
 			if n := strings.TrimSpace(asString(m["phone_number"])); n != "" {
+				numbers = append(numbers, n)
+				ids = append(ids, strings.TrimSpace(asString(m["id"])))
+			}
+		}
+	}
+	if isFirm != nil {
+		for _, n := range numbers {
+			if isFirm(n) {
 				return n
 			}
 		}
 	}
-	owner, _ := obj["owner"].(map[string]any)
+	if ownerID != "" {
+		for i, id := range ids {
+			if id == ownerID {
+				return numbers[i]
+			}
+		}
+	}
+	if len(numbers) > zero {
+		return numbers[zero]
+	}
 	return strings.TrimSpace(firstString(owner, "phone_number", "sms_number"))
 }
 

@@ -250,9 +250,29 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 	sms := zoom.IsSMSEvent(event)
 	events := zoom.MapEvents(event, full)
 	locations := zoom.ArtifactURLs(event, full)
+	var pushErr error
+	failDetail := "Core event delivery failed; retry scheduled."
 	if sms {
-		events = zoom.MapSMSEvents(event, full)
+		// A group text lists outside numbers beside the firm's; the firm's
+		// SMS-enabled numbers pick out which one it came in on.
+		var isFirm func(string) bool
+		if zoom.GroupText(event, full) {
+			numbers, err := s.SMSNumbers(ctx)
+			if err != nil {
+				pushErr = fmt.Errorf("listing the firm's texting numbers: %w", err)
+				failDetail = "Zoom's texting numbers couldn't be read; retry scheduled."
+			}
+			firm := map[string]bool{}
+			for _, n := range numbers {
+				firm[n.E164] = true
+			}
+			isFirm = func(e164 string) bool { return firm[e164] }
+		}
+		events = zoom.MapSMSEventsFor(event, full, isFirm)
 		locations = zoom.SMSAttachmentURLs(event, full)
+		if pushErr != nil {
+			events = nil
+		}
 	}
 	if backfilled {
 		events = []zoom.ContractEvent{{Type: "call.completed", Data: full}}
@@ -262,8 +282,7 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 			return false, err
 		}
 	}
-	var pushErr error
-	for delivered < len(events) {
+	for pushErr == nil && delivered < len(events) {
 		ev := events[delivered]
 		if sms {
 			// The id comes from Zoom's message id, so a message Zoom delivers twice
@@ -301,7 +320,7 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 	if pushErr != nil {
 		status = "failed"
 		retries = one
-		detail = "Core event delivery failed; retry scheduled."
+		detail = failDetail
 		processed = nil
 		s.c.Log.Printf("phone-zoom: contract push: %v", pushErr)
 	}

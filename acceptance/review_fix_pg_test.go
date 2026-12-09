@@ -313,3 +313,35 @@ func TestSetupSavesSMSInboxDays(t *testing.T) {
 		t.Fatalf("zero days: %d %s", r.Code, r.Body)
 	}
 }
+
+// MOD-ZSM-02 (review P2): a group text whose first recipient is another outside
+// number becomes message.received on the firm's SMS-enabled number. If Zoom's
+// number list can't be read, the row waits and nothing is guessed.
+func TestGroupTextNamesTheFirmNumber(t *testing.T) {
+	k := installedSMS(t)
+	obj := inboundObject(k, "msg-group")
+	obj["to_members"] = []any{
+		map[string]any{"display_name": "Riley Placeholder", "phone_number": "+15555550107"},
+		map[string]any{"display_name": "Front desk", "phone_number": firmQueueNumber},
+	}
+	obj["owner"] = map[string]any{"type": "callQueue", "id": frontDeskQueueID}
+	k.fake.FailOnce("/phone/numbers", http.StatusServiceUnavailable)
+	k.want(k.postZoomSigned(smsWebhook("phone.sms_received", obj, time.Now().UnixMilli())), http.StatusOK)
+	k.drainSMS()
+	k.DeliverEvents()
+	if n := len(k.sms.Events(zoom.SMSEventReceived)); n != 0 {
+		t.Fatalf("%d events sent while the firm's numbers couldn't be read", n)
+	}
+	if n := k.moduleCount(`SELECT count(*) FROM webhook_inbox WHERE event_name='phone.sms_received' AND status='failed'`); n != 1 {
+		t.Fatalf("%d rows waiting for a retry, want 1", n)
+	}
+	if _, err := k.ModuleDB("phone-zoom").Exec(`UPDATE webhook_inbox SET next_attempt_at=now()`); err != nil {
+		t.Fatal(err)
+	}
+	k.drainSMS()
+	got := k.waitSMS(zoom.SMSEventReceived, 1)
+	data, _ := got[0]["data"].(map[string]any)
+	if data["provider_number_id"] != firmQueueNumber || data["to_e164"] != firmQueueNumber || data["from_e164"] != clientNumber {
+		t.Fatalf("group text data %v", data)
+	}
+}
