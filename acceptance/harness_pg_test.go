@@ -198,6 +198,7 @@ func newKit(t *testing.T) *kit {
 			ZoomAPIBase:     fake.URL + "/v2",
 			ZoomOAuthBase:   fake.URL,
 			DownloadOrigins: []string{fake.URL},
+			ShareOrigin:     share.URL,
 		})
 		k.server = srv
 		k.moduleSecret = m.WebhookSecret

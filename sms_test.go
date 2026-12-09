@@ -14,6 +14,8 @@ import (
 
 // PRD 9.2 and CORE-44: a share link is read once, its bytes go to Zoom as an
 // attachment of the right type, and no error or log line repeats the link.
+// The link's host is the firm's public domain; only its /share/f/ path is read,
+// from the core's own origin.
 func TestFetchShareLink(t *testing.T) {
 	png := []byte("\x89PNG\r\n\x1a\nsynthetic")
 	big := bytes.Repeat([]byte("a"), zoomSMSAttachmentMaxBytes+1)
@@ -24,15 +26,15 @@ func TestFetchShareLink(t *testing.T) {
 			t.Error("a share link read carried an Authorization header")
 		}
 		switch r.URL.Path {
-		case "/png":
+		case "/share/f/png-synthetic-signature":
 			w.Header().Set("Content-Type", "application/octet-stream")
 			_, _ = w.Write(png)
-		case "/gif":
+		case "/share/f/gif-synthetic-signature":
 			w.Header().Set("Content-Type", "image/gif; charset=binary")
 			_, _ = w.Write([]byte("GIF89a"))
-		case "/big":
+		case "/share/f/big-synthetic-signature":
 			_, _ = w.Write(big)
-		case "/gone":
+		case "/share/f/gone-synthetic-signature":
 			http.Error(w, "gone", http.StatusGone)
 		default:
 			http.Error(w, "boom", http.StatusInternalServerError)
@@ -40,23 +42,25 @@ func TestFetchShareLink(t *testing.T) {
 	}))
 	defer srv.Close()
 	var logs bytes.Buffer
-	s := New(Config{HTTP: srv.Client(), Log: log.New(&logs, "", 0)})
+	s := New(Config{Core: srv.URL, HTTP: srv.Client(), Log: log.New(&logs, "", 0)})
 	ctx := context.Background()
 
-	a, err := s.fetchShareLink(ctx, srv.URL+"/png?sig=synthetic-signature")
+	a, err := s.fetchShareLink(ctx, "https://firm.example.test/share/f/png-synthetic-signature")
 	if err != nil || a.Type != "PNG" || a.Base64 != base64.StdEncoding.EncodeToString(png) || hits != 1 {
 		t.Fatalf("png: %+v %v hits=%d", a, err, hits)
 	}
-	if a, err := s.fetchShareLink(ctx, srv.URL+"/gif?sig=x"); err != nil || a.Type != "GIF" {
+	if a, err := s.fetchShareLink(ctx, srv.URL+"/share/f/gif-synthetic-signature"); err != nil || a.Type != "GIF" {
 		t.Fatalf("gif: %+v %v", a, err)
 	}
 	for _, tc := range []struct{ link, code string }{
-		{srv.URL + "/gone?sig=synthetic-signature", "not_found"},
-		{srv.URL + "/broken?sig=synthetic-signature", "unavailable"},
-		{srv.URL + "/big?sig=synthetic-signature", "too_large"},
-		{"ftp://files.example.test/x?sig=synthetic-signature", "invalid_input"},
-		{"https://user:pw@files.example.test/x?sig=synthetic-signature", "invalid_input"},
-		{"http://127.0.0.1:1/closed?sig=synthetic-signature", "unavailable"},
+		{"https://firm.example.test/share/f/gone-synthetic-signature", "not_found"},
+		{"https://firm.example.test/share/f/broken-synthetic-signature", "unavailable"},
+		{"https://firm.example.test/share/f/big-synthetic-signature", "too_large"},
+		{"ftp://files.example.test/share/f/x-synthetic-signature", "invalid_input"},
+		{"https://user:pw@files.example.test/share/f/x-synthetic-signature", "invalid_input"},
+		{"https://firm.example.test/files/x-synthetic-signature", "invalid_input"},
+		{"https://firm.example.test/share/f/x/../../admin-synthetic-signature", "invalid_input"},
+		{"https://firm.example.test/share/f/x-synthetic-signature?next=elsewhere", "invalid_input"},
 	} {
 		_, err := s.fetchShareLink(ctx, tc.link)
 		var oe *operationError
@@ -71,8 +75,78 @@ func TestFetchShareLink(t *testing.T) {
 			t.Fatalf("error repeats the link: %v", err)
 		}
 	}
+	// A core that can't be reached is unavailable.
+	closed := New(Config{Core: "http://127.0.0.1:1", Log: log.New(&logs, "", 0)})
+	if _, err := closed.fetchShareLink(ctx, "https://firm.example.test/share/f/x-synthetic-signature"); err == nil {
+		t.Fatal("a closed core read as a file")
+	} else if oe := (*operationError)(nil); !errors.As(err, &oe) || oe.Code != "unavailable" {
+		t.Fatalf("closed core: %v", err)
+	}
 	if strings.Contains(logs.String(), "synthetic-signature") || strings.Contains(logs.String(), srv.URL) {
 		t.Fatalf("log repeats the link: %s", logs.String())
+	}
+}
+
+// Review P2, MOD-ZSM-03: a share link read goes only to the core's origin. A link
+// naming another host is read from the core, never from that host; plain http is
+// refused when the core is https; a redirect off the core's origin is refused and
+// not followed, while one on it is followed.
+func TestFetchShareLinkPinnedToCore(t *testing.T) {
+	otherHits := 0
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherHits++
+		_, _ = w.Write([]byte("not a firm file"))
+	}))
+	defer other.Close()
+	coreHits := 0
+	var core *httptest.Server
+	core = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		coreHits++
+		switch r.URL.Path {
+		case "/share/f/away":
+			http.Redirect(w, r, other.URL+"/share/f/away", http.StatusFound)
+		case "/share/f/moved":
+			http.Redirect(w, r, core.URL+"/share/f/here", http.StatusFound)
+		case "/share/f/here":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\nfrom-core"))
+		default:
+			http.Error(w, "gone", http.StatusGone)
+		}
+	}))
+	defer core.Close()
+	var logs bytes.Buffer
+	s := New(Config{Core: core.URL, HTTP: http.DefaultClient, Log: log.New(&logs, "", 0)})
+	ctx := context.Background()
+
+	// The other server's own address is not read: its path goes to the core.
+	if a, err := s.fetchShareLink(ctx, other.URL+"/share/f/here"); err != nil || a.Type != "PNG" {
+		t.Fatalf("link naming another host: %+v %v", a, err)
+	}
+	if otherHits != 0 {
+		t.Fatalf("the other host was contacted %d times", otherHits)
+	}
+	if _, err := s.fetchShareLink(ctx, "https://firm.example.test/share/f/away"); err == nil {
+		t.Fatal("a redirect off the core was followed")
+	} else if ie := (*inputErr)(nil); !errors.As(err, &ie) {
+		t.Fatalf("redirect off the core: %v, want invalid_input", err)
+	}
+	if otherHits != 0 {
+		t.Fatalf("a redirect reached the other host %d times", otherHits)
+	}
+	if a, err := s.fetchShareLink(ctx, "https://firm.example.test/share/f/moved"); err != nil || a.Type != "PNG" {
+		t.Fatalf("redirect on the core: %+v %v", a, err)
+	}
+
+	// An https core takes only https links.
+	tls := New(Config{Core: "https://core.example.test", Log: log.New(&logs, "", 0)})
+	if _, err := tls.fetchShareLink(ctx, "http://firm.example.test/share/f/here"); err == nil {
+		t.Fatal("plain http accepted with an https core")
+	} else if ie := (*inputErr)(nil); !errors.As(err, &ie) {
+		t.Fatalf("plain http: %v, want invalid_input", err)
+	}
+	if coreHits != 4 {
+		t.Fatalf("core read %d times, want 4", coreHits)
 	}
 }
 

@@ -130,7 +130,11 @@ tabs:
 }
 
 // shareServer stands in for the core's CORE-44 file share links: each link
-// serves one file and counts every read.
+// serves one file and counts every read. Links name the firm's public domain, as
+// the core makes them; phone-zoom reads their path from this server, which the
+// module's config names as the core's origin for share links.
+const firmPublicHost = "firm.example.test"
+
 type shareServer struct {
 	URL   string
 	mu    sync.Mutex
@@ -151,7 +155,7 @@ func startShareServer(t *testing.T) *shareServer {
 		f, ok := s.files[r.URL.Path]
 		s.hits[r.URL.Path]++
 		s.mu.Unlock()
-		if !ok || r.URL.Query().Get("sig") == "" {
+		if !ok {
 			http.Error(w, "gone", http.StatusGone)
 			return
 		}
@@ -165,11 +169,11 @@ func startShareServer(t *testing.T) *shareServer {
 
 // Put serves body at a new share link and returns the link.
 func (s *shareServer) Put(contentType string, body []byte) (link, path string) {
-	path = "/files/share/" + uuid.NewString()
+	path = "/share/f/" + strings.ReplaceAll(uuid.NewString()+uuid.NewString(), "-", "")
 	s.mu.Lock()
 	s.files[path] = sharedFile{contentType: contentType, body: body}
 	s.mu.Unlock()
-	return s.URL + path + "?sig=" + uuid.NewString(), path
+	return "https://" + firmPublicHost + path, path
 }
 
 func (s *shareServer) Hits(path string) int {
@@ -459,7 +463,7 @@ func TestMODZSM03SendPictureAndDelivered(t *testing.T) {
 		t.Fatalf("attachments %+v", m.Attachments)
 	}
 	for _, s := range []string{first["result"].(map[string]any)["provider_message_id"].(string), mustJSON(t, first)} {
-		if strings.Contains(s, k.share.URL) {
+		if strings.Contains(s, path) {
 			t.Fatal("the send result repeats the share link")
 		}
 	}
@@ -497,7 +501,7 @@ func TestMODZSM03SendPictureAndDelivered(t *testing.T) {
 		{"voice-only number", map[string]any{"provider_number_id": "+15555550102", "to_e164": clientNumber, "body": "x"}, "not_found"},
 		{"bad recipient", map[string]any{"provider_number_id": firmUserNumber, "to_e164": "555-0100", "body": "x"}, "invalid_input"},
 		{"empty", map[string]any{"provider_number_id": firmUserNumber, "to_e164": clientNumber, "body": " "}, "invalid_input"},
-		{"expired link", map[string]any{"provider_number_id": firmUserNumber, "to_e164": clientNumber, "body": "x", "media": []string{k.share.URL + "/files/share/gone?sig=old"}}, "not_found"},
+		{"expired link", map[string]any{"provider_number_id": firmUserNumber, "to_e164": clientNumber, "body": "x", "media": []string{"https://" + firmPublicHost + "/share/f/gone"}}, "not_found"},
 		{"not a link", map[string]any{"provider_number_id": firmUserNumber, "to_e164": clientNumber, "body": "x", "media": []string{"file:///etc/passwd"}}, "invalid_input"},
 	} {
 		if code := errorCode(k.smsCall("send", uuid.NewString(), tc.input)); code != tc.code {
@@ -672,7 +676,7 @@ func TestSetupListsSMSScopesAndSavesTextInterval(t *testing.T) {
 // line, an event or a response (PRD 2, credentials at runtime only).
 func TestSMSKeepsSecretsAndShareLinksOut(t *testing.T) {
 	k := installedSMS(t)
-	link, _ := k.share.Put("image/jpeg", []byte("\xff\xd8\xffsynthetic-jpeg"))
+	link, path := k.share.Put("image/jpeg", []byte("\xff\xd8\xffsynthetic-jpeg"))
 	var bodies []string
 	send := k.smsCall("send", uuid.NewString(), map[string]any{"provider_number_id": firmUserNumber, "to_e164": clientNumber, "body": "Photo attached.", "media": []string{link}})
 	bodies = append(bodies, mustJSON(t, send))
@@ -686,7 +690,7 @@ func TestSMSKeepsSecretsAndShareLinksOut(t *testing.T) {
 	for _, ev := range k.sms.Events(zoom.SMSEventStatus) {
 		bodies = append(bodies, mustJSON(t, ev))
 	}
-	secrets := []string{link, strings.SplitN(link, "?", 2)[1], k.creds.ClientSecret, k.creds.WebhookSecret}
+	secrets := []string{link, strings.TrimPrefix(path, "/share/f/"), k.creds.ClientSecret, k.creds.WebhookSecret}
 	tables := map[string]string{
 		"webhook_inbox":        `SELECT coalesce(string_agg(payload::text||status_detail, ' '),'') FROM webhook_inbox`,
 		"contract_request_ids": `SELECT coalesce(string_agg(coalesce(result::text,''), ' '),'') FROM contract_request_ids`,
@@ -710,7 +714,7 @@ func TestSMSKeepsSecretsAndShareLinksOut(t *testing.T) {
 	}
 	// The Zoom token reaches Zoom alone: the share link read carries no Authorization.
 	for _, r := range k.fake.Requests() {
-		if r.Path == "/v2/phone/sms/messages" && strings.Contains(string(r.Body), k.share.URL) {
+		if r.Path == "/v2/phone/sms/messages" && strings.Contains(string(r.Body), strings.TrimPrefix(path, "/share/f/")) {
 			t.Fatal("the share link was sent to Zoom")
 		}
 	}

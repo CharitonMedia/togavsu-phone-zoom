@@ -153,21 +153,74 @@ func zoomSMSType(ct string) string {
 	}
 }
 
+// shareLinkPath is the path every CORE-44 file share link has: /share/f/ and
+// one token. The module reads only that path, and only from the core.
+var shareLinkPath = regexp.MustCompile(`^/share/f/[A-Za-z0-9_-]+$`)
+
+// errShareRedirect is a share link read that a redirect tried to take off the
+// core's origin.
+var errShareRedirect = errors.New("a share link redirected away from the core")
+
+// maxShareRedirects is net/http's own redirect limit, kept for share link reads.
+var maxShareRedirects = ten
+
+// shareOrigin is the scheme and host share links are read from: ShareOrigin, else Core.
+func (s *Server) shareOrigin() (*url.URL, error) {
+	base := s.c.ShareOrigin
+	if base == "" {
+		base = s.c.Core
+	}
+	o, err := url.Parse(base)
+	if err != nil || (o.Scheme != "https" && o.Scheme != "http") || o.Host == "" {
+		return nil, fmt.Errorf("phone-zoom: the core address is not an http or https origin")
+	}
+	return &url.URL{Scheme: o.Scheme, Host: o.Host}, nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
 // fetchShareLink reads one CORE-44 file share link, once. The link is a signed
 // address: it is never stored, logged or returned, and errors never carry it.
+// Only its /share/f/ path is used, read from the core's own origin; plain http
+// is taken only when that origin is http, and a redirect off it is refused.
 func (s *Server) fetchShareLink(ctx context.Context, link string) (zoomAttachment, error) {
-	u, err := url.Parse(link)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
-		return zoomAttachment{}, errInput("each media entry must be a file share link from Togavsu")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	notLink := errInput("each media entry must be a file share link from Togavsu")
+	origin, err := s.shareOrigin()
 	if err != nil {
-		return zoomAttachment{}, errInput("each media entry must be a file share link from Togavsu")
+		return zoomAttachment{}, err
 	}
-	resp, err := s.c.HTTP.Do(req)
+	u, err := url.Parse(link)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !shareLinkPath.MatchString(u.EscapedPath()) {
+		return zoomAttachment{}, notLink
+	}
+	if u.Scheme != "https" && (u.Scheme != "http" || origin.Scheme != "http") {
+		return zoomAttachment{}, notLink
+	}
+	target := &url.URL{Scheme: origin.Scheme, Host: origin.Host, Path: u.Path}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return zoomAttachment{}, notLink
+	}
+	client := *s.c.HTTP
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if !sameOrigin(next.URL, origin) {
+			return errShareRedirect
+		}
+		if len(via) >= maxShareRedirects {
+			return fmt.Errorf("phone-zoom: too many redirects reading a share link")
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return zoomAttachment{}, ctx.Err()
+		}
+		if errors.Is(err, errShareRedirect) {
+			s.c.Log.Printf("phone-zoom: a text attachment's share link redirected away from the core; not followed")
+			return zoomAttachment{}, notLink
 		}
 		s.c.Log.Printf("phone-zoom: a text attachment could not be read from its share link")
 		return zoomAttachment{}, &operationError{Code: "unavailable", Message: "The attached file couldn't be read from Togavsu. Try again."}

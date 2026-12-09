@@ -67,6 +67,10 @@ type Config struct {
 	// DownloadOrigins replaces the production HTTPS zoom.us domain allowlist in tests.
 	// Each entry is an exact origin; loopback HTTP origins are for the local fake.
 	DownloadOrigins []string
+	// ShareOrigin is where CORE-44 file share links are read. Empty uses Core: a
+	// share link names the firm's public domain, but the module reads its path
+	// from the core's own address and never contacts another host.
+	ShareOrigin string
 	// SoftphoneEmbedURL overrides the Smart Embed descriptor in local tests.
 	SoftphoneEmbedURL string
 
