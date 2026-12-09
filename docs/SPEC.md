@@ -167,29 +167,3 @@ Every module has unit tests and one Postgres acceptance suite built on pkg/modul
 
 Every PR gets the Codex checkpoint at its exact base and head SHAs; a missing, failed or stale review blocks the merge. Review-bot comments are fixed by the lane, not passed to Patrick. Fix passes: limit passes to fix the same issue to 3, then raise it with Patrick. When automation stops for any reason, the build controller emails Patrick at the stall-alert address naming the issue, the attempts and what's blocking, and work that doesn't depend on it keeps going.
 
----
-
-The section below is this module's part of the Togavsu features PRD, batch 3 (togavsu-features-batch3-prd.md), copied word for word. Its contract is docs/contracts/sms.provider.v1.md.
-
-## 9. Zoom texting (phone-zoom upgrade)
-
-### 9.1 What changes
-
-phone-zoom adds `provides: sms.provider.v1` and serves its operations and events, using the same Zoom server-to-server app the firm already configured for calls. Nothing about calls or meetings changes.
-
-### 9.2 Behavior
-
-- **Numbers:** the numbers operation lists the firm's Zoom Phone numbers that are SMS-enabled, with the Zoom user each is assigned to (mapped to a Togavsu user through the existing staff mapping) or shared for a call queue or shared line.
-- **Send:** through Zoom Phone's SMS send API as the number's assigned user or shared line, with any media fetched from the share link and uploaded the way Zoom's API takes attachments.
-- **Inbound and status:** Zoom's SMS webhook events (received and sent) arrive at the module's existing Zoom webhook endpoint, pass the same x-zm-signature check, land in the same inbox table, and the 15-second processor turns them into message.received and message.status events. This is Unified's receiver, unchanged, with SMS event types added.
-- **Media:** the media operation fetches a Zoom attachment by its id with the app's token and returns the bytes.
-- **Registration:** Zoom requires business texting registration (10DLC) in the firm's Zoom admin. When Zoom refuses a send for that reason, the status event carries Zoom's error, and texting shows "Zoom hasn't approved texting for this number yet" with no retry.
-- **Scopes:** the Zoom setup checklist on the module's settings page lists the SMS scopes beside the call scopes, so the admin can confirm the Zoom app has them.
-
-### 9.3 Acceptance
-
-- **MOD-ZSM-01** Against the Zoom fake, numbers returns only SMS-enabled numbers with their mapped users.
-- **MOD-ZSM-02** A signed inbound SMS webhook becomes one message.received event; a bad signature is refused and stored nowhere; the same webhook twice makes one event.
-- **MOD-ZSM-03** send with a picture fetches the share link once and sends one message in the fake, and a status webhook becomes message.status delivered.
-- **MOD-ZSM-04** A registration refusal from the fake becomes message.status failed with Zoom's error and no second send.
-- **MOD-ZSM-05** Every existing phone-zoom criterion still passes.
