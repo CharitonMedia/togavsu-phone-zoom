@@ -33,6 +33,7 @@ type settingsInput struct {
 	InboxRetrySeconds      string `json:"inbox_retry_seconds"`
 	TranscriptRetrySeconds string `json:"transcript_retry_seconds"`
 	SMSProcessSeconds      string `json:"sms_process_seconds"`
+	SMSInboxDays           string `json:"sms_inbox_days"`
 }
 
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v viewer) {
@@ -42,7 +43,7 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v viewer) 
 		return
 	}
 	values := map[string]string{}
-	for key, value := range map[string]string{"inbox_retry_seconds": in.InboxRetrySeconds, "transcript_retry_seconds": in.TranscriptRetrySeconds, "sms_process_seconds": in.SMSProcessSeconds} {
+	for key, value := range map[string]string{"inbox_retry_seconds": in.InboxRetrySeconds, "transcript_retry_seconds": in.TranscriptRetrySeconds, "sms_process_seconds": in.SMSProcessSeconds, "sms_inbox_days": in.SMSInboxDays} {
 		if value != "" {
 			n, err := strconv.Atoi(value)
 			if err != nil || n < one {

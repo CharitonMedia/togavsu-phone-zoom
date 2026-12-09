@@ -33,7 +33,7 @@ func (s *Server) routes() []route {
 	rs := []route{
 		{Method: "GET", Path: "/setup", Summary: "Zoom setup tab", Admin: true, Page: true, h: s.setupPage},
 		{Method: "GET", Path: "/api/setup", Summary: "Setup state: scopes, webhook URL hint, settings (secrets masked)", Admin: true, h: s.setupAPI},
-		{Method: "POST", Path: "/api/settings", Summary: "Save Zoom credentials and the inbox, text and transcript intervals", Admin: true, h: s.saveSettings},
+		{Method: "POST", Path: "/api/settings", Summary: "Save Zoom credentials, the inbox, text and transcript intervals, and the days texts stay in the inbox", Admin: true, h: s.saveSettings},
 		{Method: "GET", Path: "/api/softphone", Summary: "Softphone descriptor (embed URL, origin, messages)", h: s.softphoneAPI},
 		{Method: "GET", Path: "/api/scopes", Summary: "Required Zoom S2S admin scopes, call and SMS", Admin: true, h: s.scopesAPI},
 	}

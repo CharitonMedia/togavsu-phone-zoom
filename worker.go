@@ -104,6 +104,9 @@ func (s *Server) RunWorker(ctx context.Context) {
 					if e := s.purgeContractAnswers(ctx); e != nil && ctx.Err() == nil {
 						s.c.Log.Printf("phone-zoom: receipt cleanup: %v", e)
 					}
+					if _, e := s.purgeSMSInbox(ctx, settings); e != nil && ctx.Err() == nil {
+						s.c.Log.Printf("phone-zoom: text inbox cleanup: %v", e)
+					}
 				}
 			}
 		}
@@ -125,6 +128,65 @@ func (s *Server) RunWorker(ctx context.Context) {
 		}
 		untilFull -= wait
 	}
+}
+
+// PurgeSMSInbox deletes text rows older than sms_inbox_days, as the full pass does.
+func (s *Server) PurgeSMSInbox(ctx context.Context) (int, error) {
+	settings, err := s.loadSettingsMap(ctx)
+	if err != nil {
+		return zero, err
+	}
+	return s.purgeSMSInbox(ctx, settings)
+}
+
+// purgeSMSInbox deletes text rows (bodies and phone numbers) received more than
+// sms_inbox_days ago, with the Zoom attachment addresses they brought. Call
+// rows keep their own handling.
+func (s *Server) purgeSMSInbox(ctx context.Context, settings map[string]string) (int, error) {
+	days, err := strconv.Atoi(settings["sms_inbox_days"])
+	if err != nil || days < one {
+		return zero, fmt.Errorf("invalid sms_inbox_days")
+	}
+	if s.c.DB == nil {
+		return zero, fmt.Errorf("module database unavailable")
+	}
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return zero, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `DELETE FROM webhook_inbox WHERE starts_with(event_name,'phone.sms_') AND received_at<$1 RETURNING event_name,payload`, s.now().Add(-time.Duration(days)*hoursPerDay))
+	if err != nil {
+		return zero, err
+	}
+	var refs []string
+	purged := zero
+	for rows.Next() {
+		var event string
+		var raw []byte
+		if err := rows.Scan(&event, &raw); err != nil {
+			rows.Close()
+			return zero, err
+		}
+		purged++
+		var full map[string]any
+		if json.Unmarshal(raw, &full) != nil {
+			continue
+		}
+		for ref := range zoom.SMSAttachmentURLs(event, full) {
+			refs = append(refs, ref)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return zero, err
+	}
+	rows.Close()
+	for _, ref := range refs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM artifact_locations WHERE ref=$1`, ref); err != nil {
+			return zero, err
+		}
+	}
+	return purged, tx.Commit()
 }
 
 // ProcessNextInbox claims one due row with SKIP LOCKED. Successful pushes are

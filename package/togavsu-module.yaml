@@ -26,7 +26,7 @@ permissions:
   - scope: contracts:provide
     reason: Provide phone.provider.v1 and meetings.provider.v1 to the phone module, and sms.provider.v1 to the texting module.
   - scope: settings:read
-    reason: Read the Zoom account id, client id, secrets and the inbox, text and transcript intervals.
+    reason: Read the Zoom account id, client id, secrets, the inbox, text and transcript intervals, and how long texts stay in the inbox.
   - scope: module_settings:write
     reason: Save this module’s Zoom credentials and intervals with an admin viewer.
   - scope: events:read
@@ -118,7 +118,7 @@ help:
 
         **Numbers:** texting can send from each Zoom Phone number that has SMS turned on and is assigned to a user, a call queue or a shared line group. A user's number sends as that user; a call queue or shared line number is shared.
 
-        **Setup:** the setup tab lists the SMS scopes beside the call scopes and the SMS events to subscribe (phone.sms_received, phone.sms_sent and phone.sms_sent_failed) on the same event notification endpoint. Texts arrive there, pass the same signature check and wait in the same inbox. A text event with a bad signature is refused and not stored. The text processor works the inbox every sms_process_seconds (default 15).
+        **Setup:** the setup tab lists the SMS scopes beside the call scopes and the SMS events to subscribe (phone.sms_received, phone.sms_sent and phone.sms_sent_failed) on the same event notification endpoint. Texts arrive there, pass the same signature check and wait in the same inbox. A text event with a bad signature is refused and not stored. The text processor works the inbox every sms_process_seconds (default 15). Texts, their numbers and Zoom's attachment addresses stay in the module's inbox for sms_inbox_days (default 30) and are then deleted; the texting module keeps its own copy.
 
         **Registration:** Zoom needs business texting (10DLC) registration in your Zoom admin. If Zoom refuses a text for that reason, texting gets a failed status with Zoom's error and the text isn't sent again.
 settings:
@@ -152,3 +152,7 @@ settings:
     label: Text processing interval in seconds
     type: int
     default: "15"
+  - key: sms_inbox_days
+    label: Days to keep texts in the Zoom inbox
+    type: int
+    default: "30"

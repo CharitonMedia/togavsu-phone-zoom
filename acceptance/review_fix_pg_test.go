@@ -2,9 +2,12 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -218,5 +221,95 @@ func TestRefusalIDsAreKeyedToTheSender(t *testing.T) {
 	}
 	if n := k.moduleCount(`SELECT count(*) FROM webhook_inbox WHERE event_name=$1`, zoom.SMSRefusedEvent); n != 2 {
 		t.Fatalf("%d refusal rows queued, want one per sender", n)
+	}
+}
+
+// PRD 8.12 (inbox kept 30 days) and review P2, MOD-ZSM-02: text rows, with their
+// bodies, numbers and Zoom attachment addresses, are deleted after
+// sms_inbox_days (default 30). Newer text rows and call rows stay.
+func TestSMSInboxRowsPurgedAfterRetention(t *testing.T) {
+	k := installedSMS(t)
+	attachment := map[string]any{"id": "att-old", "download_url": k.fake.URL + "/sms/attachments/att-old", "type": "image/png"}
+	k.want(k.postZoomSigned(smsWebhook("phone.sms_received", inboundObject(k, "msg-old", attachment), time.Now().UnixMilli())), http.StatusOK)
+	k.want(k.postZoomSigned(smsWebhook("phone.sms_received", inboundObject(k, "msg-new"), time.Now().UnixMilli())), http.StatusOK)
+	call, _ := json.Marshal(zoomEvent("phone.callee_call_log_completed", map[string]any{"user_id": jordanZoomUserID, "call_logs": []any{map[string]any{"id": "log-old", "call_id": "call-old"}}}))
+	k.want(k.postZoomSigned(call), http.StatusOK)
+	k.drainSMS()
+	db := k.ModuleDB("phone-zoom")
+	for _, q := range []string{
+		`UPDATE webhook_inbox SET received_at=now()-interval '31 days' WHERE payload->'payload'->'object'->>'message_id'='msg-old'`,
+		`UPDATE webhook_inbox SET received_at=now()-interval '31 days' WHERE event_name='phone.callee_call_log_completed'`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := k.moduleCount(`SELECT count(*) FROM artifact_locations WHERE ref='sms-attachment:att-old'`); n != 1 {
+		t.Fatalf("attachment address not stored before the purge (%d)", n)
+	}
+	n, err := k.server.PurgeSMSInbox(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("purged %d rows, %v; want 1", n, err)
+	}
+	if n := k.moduleCount(`SELECT count(*) FROM webhook_inbox WHERE payload::text LIKE '%msg-old%' OR payload::text LIKE '%att-old%'`); n != 0 {
+		t.Fatalf("%d old text rows kept", n)
+	}
+	if n := k.moduleCount(`SELECT count(*) FROM artifact_locations WHERE ref='sms-attachment:att-old'`); n != 0 {
+		t.Fatal("the old text's attachment address was kept")
+	}
+	if n := k.moduleCount(`SELECT count(*) FROM webhook_inbox WHERE payload::text LIKE '%msg-new%'`); n != 1 {
+		t.Fatalf("the newer text row is gone (%d)", n)
+	}
+	if n := k.moduleCount(`SELECT count(*) FROM webhook_inbox WHERE event_name='phone.callee_call_log_completed'`); n != 1 {
+		t.Fatal("a call row was purged with the texts")
+	}
+	// A shorter setting purges the newer row too.
+	k.Admin.Must(http.StatusOK, "PUT", "/api/v1/modules/phone-zoom/settings", map[string]string{"sms_inbox_days": "1"})
+	if _, err := db.Exec(`UPDATE webhook_inbox SET received_at=now()-interval '2 days' WHERE payload::text LIKE '%msg-new%'`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := k.server.PurgeSMSInbox(context.Background()); err != nil || n != 1 {
+		t.Fatalf("purged %d rows, %v with a 1-day setting", n, err)
+	}
+}
+
+// Review P2: the setup form carries sms_inbox_days with its label, help text and
+// default 30, saves it with exactly the fields it renders, and refuses 0 in a
+// plain sentence.
+func TestSetupSavesSMSInboxDays(t *testing.T) {
+	k := installedSMS(t)
+	token := k.ContextFor("admin", "phone-zoom", "")
+	page := k.want(k.Admin.Raw("GET", "/m/phone-zoom/setup", nil, "X-Togavsu-Context-Token", token), http.StatusOK)
+	if !strings.Contains(page.Body, "Days to keep texts in the Zoom inbox") || !strings.Contains(page.Body, "inbox after this many days. The default is 30.") {
+		t.Fatal("setup has no label or help text for sms_inbox_days")
+	}
+	action := regexp.MustCompile(`<form method="post" action="([^"]+)"`).FindStringSubmatch(page.Body)
+	if len(action) != 2 {
+		t.Fatal("setup has no form")
+	}
+	form := url.Values{}
+	for _, input := range regexp.MustCompile(`<input([^>]*)>`).FindAllStringSubmatch(page.Body, -1) {
+		name := regexp.MustCompile(`name="([^"]*)"`).FindStringSubmatch(input[1])
+		if len(name) != 2 {
+			continue
+		}
+		value := ""
+		if v := regexp.MustCompile(`value="([^"]*)"`).FindStringSubmatch(input[1]); len(v) == 2 {
+			value = htmlUnescape(v[1])
+		}
+		form.Set(name[1], value)
+	}
+	if form.Get("sms_inbox_days") != "30" {
+		t.Fatalf("sms_inbox_days shows %q, want the default 30", form.Get("sms_inbox_days"))
+	}
+	form.Set("sms_inbox_days", "45")
+	k.want(k.Admin.Raw("POST", action[1], []byte(form.Encode()), "Content-Type", "application/x-www-form-urlencoded", "X-CSRF-Token", ""), http.StatusSeeOther)
+	values := k.ModuleClient("phone-zoom").Must(http.StatusOK, "GET", "/api/v1/modules/phone-zoom/settings", nil)
+	if !regexp.MustCompile(`"key":"sms_inbox_days"[^}]*"value":"45"`).MatchString(values.Body) && !regexp.MustCompile(`"value":"45"[^}]*"key":"sms_inbox_days"`).MatchString(values.Body) {
+		t.Fatalf("sms_inbox_days not saved: %s", values.Body)
+	}
+	bad := url.Values{"csrf": {form.Get("csrf")}, "context": {token}, "sms_inbox_days": {"0"}}
+	if r := k.Admin.Raw("POST", action[1], []byte(bad.Encode()), "Content-Type", "application/x-www-form-urlencoded", "X-CSRF-Token", ""); r.Code != http.StatusUnprocessableEntity || !strings.Contains(r.Body, "sms_inbox_days must be a positive whole number") {
+		t.Fatalf("zero days: %d %s", r.Code, r.Body)
 	}
 }
