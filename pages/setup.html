@@ -53,6 +53,23 @@
 </section>
 
 <section>
+<h2>Texting</h2>
+<p class="note">Texting uses the same Zoom app. Add these SMS scopes beside the call scopes above:</p>
+<ul>
+{{range .Data.SMSScopes}}<li><code>{{.}}</code></li>{{end}}
+</ul>
+<p class="note">Subscribe to these SMS events on the same event notification endpoint:</p>
+<ul>
+{{range .Data.SMSEvents}}<li><code>{{.}}</code></li>{{end}}
+</ul>
+<p class="note">The SMS event subscriptions need this read scope:</p>
+<ul>
+{{range .Data.SMSEventScopes}}<li><code>{{.}}</code></li>{{end}}
+</ul>
+<p class="note">Zoom only texts from numbers with SMS turned on. Zoom also needs business texting (10DLC) registration in your Zoom admin before it sends texts from a number.</p>
+</section>
+
+<section>
 <h2>Credentials</h2>
 <form method="post" action="{{prefix}}/api/settings">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -66,6 +83,8 @@
 {{if .Data.HasWebhook}}<p class="note">A webhook secret is saved. Leave blank to keep it.</p>{{end}}
 <label>Inbox retry interval in seconds <input type="number" min="1" step="1" name="inbox_retry_seconds" value="{{index .Data.Settings "inbox_retry_seconds"}}"></label>
 <label>Voicemail transcript retry interval in seconds <input type="number" min="1" step="1" name="transcript_retry_seconds" value="{{index .Data.Settings "transcript_retry_seconds"}}"></label>
+<label>Text processing interval in seconds <input type="number" min="1" step="1" name="sms_process_seconds" value="{{index .Data.Settings "sms_process_seconds"}}"></label>
+<p class="note">How often new texts and text statuses go to the texting module. The default is 15.</p>
 <button type="submit">Save settings</button>
 </form>
 </section>

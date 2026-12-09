@@ -17,7 +17,8 @@ func (s *Server) setupAPI(w http.ResponseWriter, r *http.Request, v viewer) {
 }
 
 func (s *Server) scopesAPI(w http.ResponseWriter, _ *http.Request, _ viewer) {
-	writeJSON(w, http.StatusOK, map[string]any{"scopes": zoom.AdminScopes, "event_scopes": zoom.EventScopes, "webhook_events": zoom.WebhookEvents, "webhook_path": zoom.WebhookPath})
+	writeJSON(w, http.StatusOK, map[string]any{"scopes": zoom.AdminScopes, "event_scopes": zoom.EventScopes, "webhook_events": zoom.WebhookEvents, "webhook_path": zoom.WebhookPath,
+		"sms_scopes": zoom.SMSScopes, "sms_event_scopes": zoom.SMSEventScopes, "sms_webhook_events": zoom.SMSWebhookEvents})
 }
 
 func (s *Server) softphoneAPI(w http.ResponseWriter, _ *http.Request, _ viewer) {
@@ -31,6 +32,7 @@ type settingsInput struct {
 	ZoomWebhookSecret      string `json:"zoom_webhook_secret"`
 	InboxRetrySeconds      string `json:"inbox_retry_seconds"`
 	TranscriptRetrySeconds string `json:"transcript_retry_seconds"`
+	SMSProcessSeconds      string `json:"sms_process_seconds"`
 }
 
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v viewer) {
@@ -40,7 +42,7 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v viewer) 
 		return
 	}
 	values := map[string]string{}
-	for key, value := range map[string]string{"inbox_retry_seconds": in.InboxRetrySeconds, "transcript_retry_seconds": in.TranscriptRetrySeconds} {
+	for key, value := range map[string]string{"inbox_retry_seconds": in.InboxRetrySeconds, "transcript_retry_seconds": in.TranscriptRetrySeconds, "sms_process_seconds": in.SMSProcessSeconds} {
 		if value != "" {
 			n, err := strconv.Atoi(value)
 			if err != nil || n < one {

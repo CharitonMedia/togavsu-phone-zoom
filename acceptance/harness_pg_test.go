@@ -47,6 +47,12 @@ type kit struct {
 	server     *phonezoom.Server
 	stopWorker func()
 	faults     *faultHTTP
+
+	// Texting (PRD section 9): a texting fixture consumer of sms.provider.v1 and a
+	// local stand-in for the core's CORE-44 file share links.
+	sms        *smsConsumer
+	smsFixture []byte
+	share      *shareServer
 }
 
 type testCreds struct {
@@ -160,13 +166,14 @@ func newKit(t *testing.T) *kit {
 	fake := fakezoom.Start(t, fakezoom.Config{TokenExpiresIn: 3600})
 	fake.RecordRequests()
 	cons := &fixtureConsumer{}
+	share := startShareServer(t)
 	creds := testCreds{
 		AccountID:     uuid.NewString(),
 		ClientID:      uuid.NewString(),
 		ClientSecret:  uuid.NewString(),
 		WebhookSecret: uuid.NewString(),
 	}
-	k := &kit{Core: c, t: t, logs: &syncBuffer{}, fake: fake, cons: cons, creds: creds}
+	k := &kit{Core: c, t: t, logs: &syncBuffer{}, fake: fake, cons: cons, creds: creds, sms: &smsConsumer{}, share: share}
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("module log:\n%s", k.logs.String())
@@ -174,7 +181,7 @@ func newKit(t *testing.T) *kit {
 	})
 
 	c.Serve(phonezoom.ID, func(m coretest.Module) http.Handler {
-		client := zoomAndCoreClient(fake, m.CoreURL)
+		client := zoomAndCoreClient(fake, m.CoreURL, share.URL)
 		k.faults = &faultHTTP{base: client.Transport}
 		client.Transport = k.faults
 		srv := phonezoom.New(phonezoom.Config{
@@ -201,6 +208,9 @@ func newKit(t *testing.T) *kit {
 		cons.secret = m.WebhookSecret
 		return cons.Handler()
 	})
+	c.Serve(smsFixtureID, func(m coretest.Module) http.Handler {
+		return k.sms.Handler(m)
+	})
 
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -212,6 +222,10 @@ func newKit(t *testing.T) *kit {
 		t.Fatal(err)
 	}
 	k.fixture, err = modulekit.Build(priv, fixtureFiles())
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.smsFixture, err = modulekit.Build(priv, smsFixtureFiles())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,9 +432,10 @@ func (k *kit) callContract(contract, op string, input any) coretest.Resp {
 	return k.ModuleClient(fixtureID).Do("POST", "/api/v1/modules/contracts/"+contract+"/"+op, body)
 }
 
-// zoomAndCoreClient allows Zoom traffic only to the fake and core API traffic to the
-// core's host. Production Zoom hosts are refused (MOD-ZOM-07).
-func zoomAndCoreClient(fake *fakezoom.Server, coreURL string) *http.Client {
+// zoomAndCoreClient allows Zoom traffic only to the fake, core API traffic to the
+// core's host and share-link reads to the local share server. Production Zoom
+// hosts are refused (MOD-ZOM-07).
+func zoomAndCoreClient(fake *fakezoom.Server, coreURL string, extra ...string) *http.Client {
 	u, err := url.Parse(coreURL)
 	if err != nil {
 		panic(err)
@@ -429,7 +444,15 @@ func zoomAndCoreClient(fake *fakezoom.Server, coreURL string) *http.Client {
 	if err != nil {
 		panic(err)
 	}
-	return &http.Client{Transport: &hostAllow{hosts: []string{fakeU.Host, u.Host}}}
+	hosts := []string{fakeU.Host, u.Host}
+	for _, e := range extra {
+		eu, err := url.Parse(e)
+		if err != nil {
+			panic(err)
+		}
+		hosts = append(hosts, eu.Host)
+	}
+	return &http.Client{Transport: &hostAllow{hosts: hosts}}
 }
 
 type hostAllow struct {

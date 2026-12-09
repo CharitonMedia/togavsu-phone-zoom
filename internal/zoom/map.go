@@ -14,6 +14,9 @@ const ProviderID = "phone-zoom"
 type ContractEvent struct {
 	Type string
 	Data map[string]any
+	// Key, when set, is the event's stable identity: the processor derives the
+	// contract event id from it, so a repeat of the same Zoom message makes one event.
+	Key string
 }
 
 // RecordingRef is one entry in meeting.recording.ready recording_refs.

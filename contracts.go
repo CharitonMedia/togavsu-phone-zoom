@@ -73,7 +73,7 @@ func (s *Server) contractResult(result any, err error) map[string]any {
 // Only side effects are retained. A transaction claims the key before running;
 // concurrent inserts wait for its result rather than repeating the side effect.
 func (s *Server) withIdempotency(ctx context.Context, operation string, env contractEnvelope, run func() (any, error)) map[string]any {
-	if operation != "meetings/create_meeting_link" && operation != "phone/backfill" {
+	if operation != "meetings/create_meeting_link" && operation != "phone/backfill" && operation != "sms/send" {
 		result, err := run()
 		return s.contractResult(result, err)
 	}
