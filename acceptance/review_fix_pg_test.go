@@ -166,3 +166,57 @@ func TestSendOutageAfterMediaReadNamesTheOutage(t *testing.T) {
 		t.Fatalf("outage notes %q", kept)
 	}
 }
+
+// MOD-ZSM-04 (review P2): a Zoom 404 or invalid parameter on send is not a
+// carrier refusal. The answer is a plain error with Zoom's reason, no failed
+// status event goes out, nothing is stored, and a later retry can send.
+func TestSendNonRefusalErrorsArePlain(t *testing.T) {
+	k := installedSMS(t)
+	input := map[string]any{"provider_number_id": firmUserNumber, "to_e164": clientNumber, "body": "Your appointment is tomorrow."}
+	for _, tc := range []struct {
+		status, code  int
+		message, want string
+	}{
+		{http.StatusNotFound, 1001, "User does not exist: zu_jordan_testwell.", "not_found"},
+		{http.StatusBadRequest, 300, "Invalid to_members phone number.", "invalid_input"},
+	} {
+		k.fake.RefuseSMS(firmUserNumber, tc.status, tc.code, tc.message)
+		requestID := uuid.NewString()
+		out := k.smsCall("send", requestID, input)
+		msg, _ := out["error"].(map[string]any)["message"].(string)
+		if errorCode(out) != tc.want || !strings.Contains(msg, tc.message) {
+			t.Fatalf("HTTP %d code %d answered %v, want %s with Zoom's reason", tc.status, tc.code, out, tc.want)
+		}
+		k.fake.RefuseSMS(firmUserNumber, 0, 0, "")
+		if ok := result(t, k.smsCall("send", requestID, input)); ok["status"] != "queued" {
+			t.Fatalf("retry after HTTP %d answered %v", tc.status, ok)
+		}
+	}
+	k.drainSMS()
+	k.DeliverEvents()
+	if n := len(k.sms.Events(zoom.SMSEventStatus)); n != 0 {
+		t.Fatalf("%d status events for errors that aren't refusals", n)
+	}
+	if n := k.moduleCount(`SELECT count(*) FROM webhook_inbox WHERE event_name=$1`, zoom.SMSRefusedEvent); n != 0 {
+		t.Fatalf("%d refusal rows queued", n)
+	}
+}
+
+// MOD-ZSM-04 with two senders: refusals of the same request_id from two
+// consumers are two failed statuses with two ids, not one swallowed as a duplicate.
+func TestRefusalIDsAreKeyedToTheSender(t *testing.T) {
+	k := installedSMS(t)
+	k.fake.RefuseSMS(firmUserNumber, http.StatusBadRequest, 33114, "The sender number is not registered for business texting (10DLC).")
+	requestID := uuid.NewString()
+	input := map[string]any{"provider_number_id": firmUserNumber, "to_e164": clientNumber, "body": "Reminder."}
+	_, a := k.directContract("send", smsFixtureID, requestID, input, nil)
+	_, b := k.directContract("send", "texting-two", requestID, input, nil)
+	idA := a["result"].(map[string]any)["provider_message_id"]
+	idB := b["result"].(map[string]any)["provider_message_id"]
+	if idA == idB || a["result"].(map[string]any)["status"] != "failed" || b["result"].(map[string]any)["status"] != "failed" {
+		t.Fatalf("refusals answered %v and %v", a, b)
+	}
+	if n := k.moduleCount(`SELECT count(*) FROM webhook_inbox WHERE event_name=$1`, zoom.SMSRefusedEvent); n != 2 {
+		t.Fatalf("%d refusal rows queued, want one per sender", n)
+	}
+}

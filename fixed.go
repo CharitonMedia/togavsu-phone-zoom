@@ -75,15 +75,17 @@ var float64Bits = two << five
 
 // httpStatusOK and friends, named for handlers.
 var (
-	httpOK           = two * hundred
-	httpCreated      = two*hundred + one
-	httpNoContent    = two*hundred + four
-	httpBadRequest   = four * hundred
-	httpUnauthorized = four*hundred + one
-	httpForbidden    = four*hundred + three
-	httpNotFound     = four*hundred + four
-	httpTooMany      = four*hundred + two*ten + nine
-	httpServerErr    = five * hundred
+	httpOK            = two * hundred
+	httpCreated       = two*hundred + one
+	httpNoContent     = two*hundred + four
+	httpBadRequest    = four * hundred
+	httpUnauthorized  = four*hundred + one
+	httpForbidden     = four*hundred + three
+	httpNotFound      = four*hundred + four
+	httpConflict      = four*hundred + nine
+	httpUnprocessable = four*hundred + two*ten + two
+	httpTooMany       = four*hundred + two*ten + nine
+	httpServerErr     = five * hundred
 )
 
 // Zoom Phone voicemail transcription.status values (live recon).

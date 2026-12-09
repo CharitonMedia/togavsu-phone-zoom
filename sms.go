@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/CharitonMedia/togavsu-phone-zoom/internal/zoom"
+	"github.com/google/uuid"
 )
 
 // Zoom texting (PRD section 9): sms.provider.v1 on the same Zoom
@@ -256,16 +257,56 @@ func mediaType(ct string) string {
 	return strings.ToLower(strings.TrimSpace(ct))
 }
 
-// smsRefusal reports a Zoom refusal of the send itself, such as a number whose
-// business texting (10DLC) registration Zoom hasn't approved. A sign-in
-// failure, a rate limit or Zoom being down stays an error the caller can retry.
+// Zoom's shared error codes that say the request or the app is wrong, not that
+// a carrier refused the text: 300 is an invalid parameter, 124 an invalid access
+// token and 4711 a token without the scope the call needs.
+var (
+	zoomInvalidParameter = three * hundred
+	zoomInvalidToken     = hundred + twenty + four
+	zoomMissingScope     = four*thousand + seven*hundred + ten + one
+)
+
+// smsRefusal reports Zoom refusing to carry the text itself, such as a number
+// whose business texting (10DLC) registration Zoom hasn't approved: a 400 or 403
+// with a Zoom code other than its shared invalid parameter, token and scope
+// codes, or a 409 or 422. Everything else stays an error: a 404 or invalid
+// parameter names what was wrong (smsSendError), and a sign-in failure, a rate
+// limit or Zoom being down can be retried.
 func smsRefusal(err error) (*zoomAPIError, bool) {
 	var ze *zoomAPIError
 	if !errors.As(err, &ze) {
 		return nil, false
 	}
-	refused := ze.Status >= httpBadRequest && ze.Status < httpServerErr && ze.Status != httpUnauthorized && ze.Status != httpTooMany
-	return ze, refused
+	switch code := ze.code(); {
+	case code == zoomInvalidParameter, code == zoomInvalidToken, code == zoomMissingScope:
+		return ze, false
+	case ze.Status == httpBadRequest, ze.Status == httpForbidden, ze.Status == httpConflict, ze.Status == httpUnprocessable:
+		return ze, true
+	}
+	return ze, false
+}
+
+// smsSendError turns a Zoom answer that isn't a carrier refusal into a plain
+// error naming the cause. It returns err unchanged for an outage, a rate limit
+// or a failure that isn't Zoom's answer, so those stay retryable.
+func smsSendError(err error) error {
+	var ze *zoomAPIError
+	if !errors.As(err, &ze) {
+		return err
+	}
+	said := ze.message()
+	if said == "" {
+		said = "Zoom gave no reason."
+	}
+	switch code := ze.code(); {
+	case code == zoomInvalidToken, code == zoomMissingScope:
+		return &operationError{Code: "unavailable", Message: "Zoom refused the app's sign-in for texting: " + said + " Check the texting scopes on the Zoom setup tab."}
+	case ze.Status == httpNotFound:
+		return &operationError{Code: "not_found", Message: "Zoom couldn't find the sending user or number: " + said}
+	case code == zoomInvalidParameter:
+		return &operationError{Code: "invalid_input", Message: "Zoom refused the text as invalid: " + said}
+	}
+	return err
 }
 
 func (ze *zoomAPIError) message() string {
@@ -388,26 +429,31 @@ func (s *Server) contractSMSSend(w http.ResponseWriter, r *http.Request) {
 			attachments = append(attachments, a)
 		}
 		id, err := s.sendSMS(ctx, *from, in.ToE164, in.Body, attachments)
-		if _, refused := smsRefusal(err); err != nil && !refused && len(attachments) > zero {
-			// The share links are spent, so a retry of this request can't read the
-			// files again. Say so now, and remember it for the retry.
-			s.c.Log.Printf("phone-zoom: text send failed after its attachments were read: %v", err)
-			if merr := s.markSendOutage(ctx, env); merr != nil {
-				return nil, merr
+		ze, refused := smsRefusal(err)
+		if err != nil && !refused {
+			err = smsSendError(err)
+			var named *operationError
+			if !errors.As(err, &named) && len(attachments) > zero {
+				// The share links are spent, so a retry of this request can't read
+				// the files again. Say so now, and remember it for the retry.
+				s.c.Log.Printf("phone-zoom: text send failed after its attachments were read: %v", err)
+				if merr := s.markSendOutage(ctx, env); merr != nil {
+					return nil, merr
+				}
+				return nil, &operationError{Code: "unavailable", Message: errOutageFirst}
 			}
-			return nil, &operationError{Code: "unavailable", Message: errOutageFirst}
+			return nil, err
 		}
-		if ze, refused := smsRefusal(err); refused {
+		if refused {
 			// MOD-ZSM-04: a refusal is a failed status, stored under the request_id,
 			// so the same request never sends again.
-			refusedID := "refused-" + env.RequestID
+			// The id is the verified sender's and request_id's, so two consumers
+			// that happen to share a request_id get two separate status events.
+			refusedID := "refused-" + uuid.NewSHA1(uuid.NameSpaceOID, []byte(ID+":sms-refused:"+env.Sender+":"+env.RequestID)).String()
 			if err := s.recordRefusal(ctx, env.RequestID, refusedID, ze); err != nil {
 				return nil, err
 			}
 			return map[string]any{"provider_message_id": refusedID, "status": "failed"}, nil
-		}
-		if err != nil {
-			return nil, err
 		}
 		return map[string]any{"provider_message_id": id, "status": "queued"}, nil
 	}))

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -161,15 +162,45 @@ func TestZoomSMSType(t *testing.T) {
 	}
 }
 
-// MOD-ZSM-04: only Zoom refusing the send itself is final. A sign-in failure, a
-// rate limit or an outage can be retried.
+// MOD-ZSM-04 and review P2: only Zoom refusing to carry the text is final. Zoom's
+// shared invalid parameter (300), token (124) and scope (4711) codes and a 404
+// are plain errors naming the cause; a sign-in failure, a rate limit or an
+// outage can be retried.
 func TestSMSRefusal(t *testing.T) {
-	for status, want := range map[int]bool{400: true, 403: true, 404: true, 422: true, 401: false, 429: false, 500: false, 503: false} {
-		if _, got := smsRefusal(&zoomAPIError{Status: status}); got != want {
-			t.Errorf("HTTP %d refused=%v, want %v", status, got, want)
+	body := func(code int) []byte {
+		return []byte(`{"code":` + strconv.Itoa(code) + `,"message":"Synthetic reason."}`)
+	}
+	for _, tc := range []struct {
+		status, code int
+		want         bool
+	}{
+		{400, 33114, true}, {403, 33114, true}, {409, 33114, true}, {422, 33114, true},
+		{400, 300, false}, {403, 4711, false}, {400, 124, false}, {404, 1001, false}, {404, 0, false},
+		{401, 124, false}, {429, 0, false}, {500, 0, false}, {503, 0, false},
+	} {
+		if _, got := smsRefusal(&zoomAPIError{Status: tc.status, Body: body(tc.code)}); got != tc.want {
+			t.Errorf("HTTP %d code %d refused=%v, want %v", tc.status, tc.code, got, tc.want)
 		}
 	}
 	if _, got := smsRefusal(errors.New("dial failed")); got {
 		t.Error("a transport error read as a refusal")
+	}
+	for _, tc := range []struct {
+		status, code int
+		want         string
+	}{
+		{404, 1001, "not_found"}, {400, 300, "invalid_input"}, {400, 4711, "unavailable"}, {401, 124, "unavailable"},
+	} {
+		var oe *operationError
+		err := smsSendError(&zoomAPIError{Status: tc.status, Body: body(tc.code)})
+		if !errors.As(err, &oe) || oe.Code != tc.want || !strings.Contains(oe.Message, "Synthetic reason.") {
+			t.Errorf("HTTP %d code %d: %v, want %s naming Zoom's reason", tc.status, tc.code, err, tc.want)
+		}
+	}
+	for _, status := range []int{429, 500, 503} {
+		var ze *zoomAPIError
+		if err := smsSendError(&zoomAPIError{Status: status}); !errors.As(err, &ze) {
+			t.Errorf("HTTP %d became %v, want Zoom's error kept for a retry", status, err)
+		}
 	}
 }
