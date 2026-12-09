@@ -114,8 +114,10 @@ type zoomAttachment struct {
 	Type   string `json:"type"`
 }
 
-// sendSMS posts one text through Zoom's SMS send API as the number's user or shared line.
-func (s *Server) sendSMS(ctx context.Context, from smsNumber, to, body string, attachments []zoomAttachment) (string, error) {
+// sendSMS posts one text through Zoom's SMS send API as the number's user or shared
+// line. It returns Zoom's answer as its carrier record too; a refusal's record is
+// on the zoomAPIError.
+func (s *Server) sendSMS(ctx context.Context, from smsNumber, to, body string, attachments []zoomAttachment) (string, *carrierRecord, error) {
 	in := map[string]any{
 		"message":    body,
 		"sender":     map[string]string{"user_id": from.AssigneeID, "phone_number": from.E164},
@@ -124,16 +126,28 @@ func (s *Server) sendSMS(ctx context.Context, from smsNumber, to, body string, a
 	if len(attachments) > zero {
 		in["attachments"] = attachments
 	}
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return "", nil, err
+	}
+	resp, raw, err := s.zoomDo(ctx, http.MethodPost, "/phone/sms/messages", payload)
+	if err != nil {
+		return "", nil, err
+	}
+	record := s.newCarrierRecord(sourceAPIResponse, "send answer", s.now(), resp.Header, apiResponseRecordHeaders, raw, false)
+	if resp.StatusCode < httpOK || resp.StatusCode >= three*hundred {
+		return "", nil, &zoomAPIError{Status: resp.StatusCode, Body: raw, Record: record}
+	}
 	var out struct {
 		MessageID string `json:"message_id"`
 	}
-	if err := s.zoomJSON(ctx, http.MethodPost, "/phone/sms/messages", in, &out); err != nil {
-		return "", err
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", nil, err
 	}
 	if out.MessageID == "" {
-		return "", fmt.Errorf("Zoom accepted the text without a message id")
+		return "", nil, fmt.Errorf("Zoom accepted the text without a message id")
 	}
-	return out.MessageID, nil
+	return out.MessageID, record, nil
 }
 
 // zoomSMSType is the attachment type Zoom's send API takes for a content type.
@@ -428,7 +442,7 @@ func (s *Server) contractSMSSend(w http.ResponseWriter, r *http.Request) {
 			}
 			attachments = append(attachments, a)
 		}
-		id, err := s.sendSMS(ctx, *from, in.ToE164, in.Body, attachments)
+		id, record, err := s.sendSMS(ctx, *from, in.ToE164, in.Body, attachments)
 		ze, refused := smsRefusal(err)
 		if err != nil && !refused {
 			err = smsSendError(err)
@@ -453,9 +467,9 @@ func (s *Server) contractSMSSend(w http.ResponseWriter, r *http.Request) {
 			if err := s.recordRefusal(ctx, env.RequestID, refusedID, ze); err != nil {
 				return nil, err
 			}
-			return map[string]any{"provider_message_id": refusedID, "status": "failed"}, nil
+			return map[string]any{"provider_message_id": refusedID, "status": "failed", "carrier_record": ze.Record}, nil
 		}
-		return map[string]any{"provider_message_id": id, "status": "queued"}, nil
+		return map[string]any{"provider_message_id": id, "status": "queued", "carrier_record": record}, nil
 	}))
 }
 

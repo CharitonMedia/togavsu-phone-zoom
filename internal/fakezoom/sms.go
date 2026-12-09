@@ -240,7 +240,7 @@ func (s *Server) handleSendSMS(w http.ResponseWriter, body []byte) {
 		atts = append(atts, SMSAttachment{Type: a.Type, Bytes: raw})
 	}
 	if refused {
-		writeJSON(w, refusal.status, map[string]any{"code": refusal.code, "message": refusal.message})
+		s.writeSMSAnswer(w, refusal.status, map[string]any{"code": refusal.code, "message": refusal.message})
 		return
 	}
 	sent := SentSMS{
@@ -258,7 +258,32 @@ func (s *Server) handleSendSMS(w http.ResponseWriter, body []byte) {
 	s.mu.Lock()
 	s.sentSMS = append(s.sentSMS, sent)
 	s.mu.Unlock()
-	writeJSON(w, httpCreated, map[string]any{"message_id": sent.MessageID, "session_id": sent.SessionID})
+	s.writeSMSAnswer(w, httpCreated, map[string]any{"message_id": sent.MessageID, "session_id": sent.SessionID})
+}
+
+// writeSMSAnswer answers a send the module reached Zoom with, as Zoom does, with
+// its x-zm-trackingid header, and keeps the exact body for SMSSendAnswers.
+func (s *Server) writeSMSAnswer(w http.ResponseWriter, status int, v any) {
+	body, _ := json.Marshal(v)
+	s.mu.Lock()
+	s.smsAnswers = append(s.smsAnswers, body)
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("x-zm-trackingid", "v=2.0;clid=us06;rid=WEB_"+strings.ReplaceAll(uuid.NewString(), "-", ""))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// SMSSendAnswers returns the exact bodies the fake answered the module's text
+// sends with (accepted or refused), in order.
+func (s *Server) SMSSendAnswers() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([][]byte, zero, len(s.smsAnswers))
+	for _, a := range s.smsAnswers {
+		out = append(out, append([]byte(nil), a...))
+	}
+	return out
 }
 
 func hasSMS(capability []string) bool {

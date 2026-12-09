@@ -230,11 +230,12 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 	var raw []byte
 	var backfilled bool
 	var delivered int
-	query := `SELECT id,event_name,payload,backfilled,delivered_count FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
+	var receivedAt time.Time
+	query := `SELECT id,event_name,payload,backfilled,delivered_count,received_at FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
 	if smsOnly {
-		query = `SELECT id,event_name,payload,backfilled,delivered_count FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 AND starts_with(event_name,'phone.sms_') ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
+		query = `SELECT id,event_name,payload,backfilled,delivered_count,received_at FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 AND starts_with(event_name,'phone.sms_') ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
 	}
-	err = tx.QueryRowContext(ctx, query, s.now()).Scan(&id, &event, &raw, &backfilled, &delivered)
+	err = tx.QueryRowContext(ctx, query, s.now()).Scan(&id, &event, &raw, &backfilled, &delivered, &receivedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -273,6 +274,11 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 		if pushErr != nil {
 			events = nil
 		}
+		record, err := carrierRecordOf(ctx, tx, id)
+		if err != nil {
+			return false, err
+		}
+		withCarrierRecord(events, record, receivedAt)
 	}
 	if backfilled {
 		events = []zoom.ContractEvent{{Type: "call.completed", Data: full}}
@@ -327,10 +333,31 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 	if _, err := tx.ExecContext(ctx, `UPDATE webhook_inbox SET status=$2,status_detail=$3,processed_at=$4,delivered_count=$5,retry_count=retry_count+$7,next_attempt_at=$6 WHERE id=$1`, id, status, detail, processed, delivered, s.now().Add(retry), retries); err != nil {
 		return false, err
 	}
+	if status == "processed" {
+		// The carrier record has gone out in the event: it isn't kept.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM carrier_records WHERE inbox_id=$1`, id); err != nil {
+			return false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// withCarrierRecord adds the row's carrier record (or null) to each texting event,
+// and the webhook's receive time where Zoom gave no time of its own: received_at
+// on message.received and status_at on message.status, in RFC 3339 UTC.
+func withCarrierRecord(events []zoom.ContractEvent, record json.RawMessage, receivedAt time.Time) {
+	hookTime := receivedAt.UTC().Format(time.RFC3339Nano)
+	for _, ev := range events {
+		ev.Data["carrier_record"] = record
+		for _, key := range []string{"received_at", "status_at"} {
+			if at, ok := ev.Data[key]; ok && at == "" {
+				ev.Data[key] = hookTime
+			}
+		}
+	}
 }
 
 // CheckNextTranscript polls one pending voicemail and re-emits its provider ids

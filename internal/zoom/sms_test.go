@@ -160,3 +160,26 @@ func TestGroupTextPicksTheFirmNumber(t *testing.T) {
 		t.Error("a one-recipient text read as a group text")
 	}
 }
+
+// Carrier records: message.status carries Zoom's own time for the status as
+// status_at, date_time first and then event_ts, and "" when Zoom gives neither,
+// so the module fills in the webhook's receive time. A refusal Zoom answered at
+// once has no Zoom time.
+func TestMapSMSStatusAtCarrierRecord(t *testing.T) {
+	withTime := wrap("phone.sms_sent", map[string]any{"message_id": "m", "date_time": "2026-12-09T15:10:00Z"})
+	if got := MapSMSEvents("phone.sms_sent", withTime)[0].Data["status_at"]; got != "2026-12-09T15:10:00Z" {
+		t.Fatalf("sent status_at %v", got)
+	}
+	failed := map[string]any{"event": "phone.sms_sent_failed", "event_ts": int64(1765292400000), "payload": map[string]any{"object": map[string]any{"message_id": "m"}}}
+	if got := MapSMSEvents("phone.sms_sent_failed", failed)[0].Data["status_at"]; got != "2025-12-09T15:00:00Z" {
+		t.Fatalf("failed status_at from event_ts %v", got)
+	}
+	none := map[string]any{"event": "phone.sms_sent", "payload": map[string]any{"object": map[string]any{"message_id": "m"}}}
+	if got, ok := MapSMSEvents("phone.sms_sent", none)[0].Data["status_at"]; !ok || got != "" {
+		t.Fatalf("no Zoom time: %v %v", got, ok)
+	}
+	refused := wrap(SMSRefusedEvent, map[string]any{"provider_message_id": "refused-1", "error_code": "33114"})
+	if got, ok := MapSMSEvents(SMSRefusedEvent, refused)[0].Data["status_at"]; !ok || got != "" {
+		t.Fatalf("refusal status_at %v %v", got, ok)
+	}
+}

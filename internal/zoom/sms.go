@@ -126,28 +126,33 @@ func MapSMSEventsFor(event string, full map[string]any, isFirm func(string) bool
 		if status == "failed" || status == "undelivered" {
 			code, text = smsError(obj)
 		}
-		return []ContractEvent{statusEvent(id, status, code, text)}
+		return []ContractEvent{statusEvent(id, status, receivedAt(obj, full), code, text)}
 	case "phone.sms_sent_failed":
 		id := asString(obj["message_id"])
 		if id == "" {
 			return nil
 		}
 		code, text := smsError(obj)
-		return []ContractEvent{statusEvent(id, "failed", code, text)}
+		return []ContractEvent{statusEvent(id, "failed", receivedAt(obj, full), code, text)}
 	case SMSRefusedEvent:
 		id := asString(obj["provider_message_id"])
 		if id == "" {
 			return nil
 		}
-		return []ContractEvent{statusEvent(id, "failed", nullString(asString(obj["error_code"])), nullString(asString(obj["error_text"])))}
+		// Zoom gives no time for a refusal it answered at once; the module fills in
+		// when it received the answer.
+		return []ContractEvent{statusEvent(id, "failed", "", nullString(asString(obj["error_code"])), nullString(asString(obj["error_text"])))}
 	}
 	return nil
 }
 
-func statusEvent(id, status string, code, text any) ContractEvent {
+// statusEvent is message.status. statusAt is Zoom's time for the status, or ""
+// when Zoom gives none and the module fills in the webhook's receive time.
+func statusEvent(id, status, statusAt string, code, text any) ContractEvent {
 	return ContractEvent{Type: SMSEventStatus, Key: "status:" + id + ":" + status, Data: map[string]any{
 		"provider_message_id": id,
 		"status":              status,
+		"status_at":           statusAt,
 		"error_code":          code,
 		"error_text":          text,
 		// Zoom reports no per-message cost.
@@ -232,7 +237,8 @@ func firmNumber(obj map[string]any, isFirm func(string) bool) string {
 	return strings.TrimSpace(firstString(owner, "phone_number", "sms_number"))
 }
 
-// receivedAt passes Zoom's date_time through; with none, it uses event_ts.
+// receivedAt is Zoom's own time for a text event: date_time passed through, or
+// with none, event_ts. It is "" when Zoom gives neither.
 func receivedAt(obj, full map[string]any) string {
 	if at := asString(obj["date_time"]); at != "" {
 		return at
