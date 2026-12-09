@@ -372,12 +372,31 @@ func (s *Server) contractSMSSend(w http.ResponseWriter, r *http.Request) {
 		attachments := make([]zoomAttachment, zero, len(in.Media))
 		for _, link := range in.Media {
 			a, err := s.fetchShareLink(ctx, link)
+			var oe *operationError
+			if errors.As(err, &oe) && oe.Code == "not_found" {
+				outage, oerr := s.hadSendOutage(ctx, env)
+				if oerr != nil {
+					return nil, oerr
+				}
+				if outage {
+					return nil, &operationError{Code: "not_found", Message: errOutageRetry}
+				}
+			}
 			if err != nil {
 				return nil, err
 			}
 			attachments = append(attachments, a)
 		}
 		id, err := s.sendSMS(ctx, *from, in.ToE164, in.Body, attachments)
+		if _, refused := smsRefusal(err); err != nil && !refused && len(attachments) > zero {
+			// The share links are spent, so a retry of this request can't read the
+			// files again. Say so now, and remember it for the retry.
+			s.c.Log.Printf("phone-zoom: text send failed after its attachments were read: %v", err)
+			if merr := s.markSendOutage(ctx, env); merr != nil {
+				return nil, merr
+			}
+			return nil, &operationError{Code: "unavailable", Message: errOutageFirst}
+		}
 		if ze, refused := smsRefusal(err); refused {
 			// MOD-ZSM-04: a refusal is a failed status, stored under the request_id,
 			// so the same request never sends again.
@@ -392,6 +411,31 @@ func (s *Server) contractSMSSend(w http.ResponseWriter, r *http.Request) {
 		}
 		return map[string]any{"provider_message_id": id, "status": "queued"}, nil
 	}))
+}
+
+// Messages for a text Zoom couldn't take after its attachments were read.
+const (
+	errOutageFirst = "Zoom is unavailable, so the text wasn't sent. Its attached file was already read and its link works only once, so attach the file again when you send it again."
+	errOutageRetry = "Zoom was unavailable when this text was first sent, and its attached file's link works only once. Attach the file again and send it."
+)
+
+// markSendOutage records that a send's share links were read but Zoom didn't take
+// the text, keyed to the verified sender and request_id. No file or link is kept.
+func (s *Server) markSendOutage(ctx context.Context, env contractEnvelope) error {
+	if s.c.DB == nil {
+		return fmt.Errorf("module database is unavailable")
+	}
+	_, err := s.c.DB.ExecContext(ctx, `INSERT INTO sms_send_outages(sender,request_id,created_at) VALUES($1,$2,$3) ON CONFLICT(sender,request_id) DO NOTHING`, env.Sender, env.RequestID, s.now())
+	return err
+}
+
+func (s *Server) hadSendOutage(ctx context.Context, env contractEnvelope) (bool, error) {
+	if s.c.DB == nil {
+		return false, fmt.Errorf("module database is unavailable")
+	}
+	var n int
+	err := s.c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sms_send_outages WHERE sender=$1 AND request_id=$2`, env.Sender, env.RequestID).Scan(&n)
+	return n > zero, err
 }
 
 func (s *Server) contractSMSMedia(w http.ResponseWriter, r *http.Request) {

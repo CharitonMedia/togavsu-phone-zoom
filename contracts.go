@@ -190,10 +190,10 @@ func (s *Server) withIdempotency(ctx context.Context, operation string, env cont
 
 // purgeContractAnswers drops stored answers past the retention, in the current
 // table and in contract_request_ids, which held them before they were keyed to
-// the sender.
+// the sender, and the send outage notes that go with them.
 func (s *Server) purgeContractAnswers(ctx context.Context) error {
 	cutoff := s.now().Add(-time.Duration(contractRequestRetentionDays) * hoursPerDay)
-	for _, q := range []string{`DELETE FROM contract_answers WHERE created_at < $1`, `DELETE FROM contract_request_ids WHERE created_at < $1`} {
+	for _, q := range []string{`DELETE FROM contract_answers WHERE created_at < $1`, `DELETE FROM contract_request_ids WHERE created_at < $1`, `DELETE FROM sms_send_outages WHERE created_at < $1`} {
 		if _, err := s.c.DB.ExecContext(ctx, q, cutoff); err != nil {
 			return err
 		}

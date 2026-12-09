@@ -136,10 +136,11 @@ tabs:
 const firmPublicHost = "firm.example.test"
 
 type shareServer struct {
-	URL   string
-	mu    sync.Mutex
-	files map[string]sharedFile
-	hits  map[string]int
+	URL    string
+	mu     sync.Mutex
+	files  map[string]sharedFile
+	hits   map[string]int
+	single map[string]bool
 }
 
 type sharedFile struct {
@@ -149,11 +150,15 @@ type sharedFile struct {
 
 func startShareServer(t *testing.T) *shareServer {
 	t.Helper()
-	s := &shareServer{files: map[string]sharedFile{}, hits: map[string]int{}}
+	s := &shareServer{files: map[string]sharedFile{}, hits: map[string]int{}, single: map[string]bool{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		f, ok := s.files[r.URL.Path]
 		s.hits[r.URL.Path]++
+		if s.single[r.URL.Path] {
+			// The core's links are single use: a second read gets 410.
+			delete(s.files, r.URL.Path)
+		}
 		s.mu.Unlock()
 		if !ok {
 			http.Error(w, "gone", http.StatusGone)
@@ -174,6 +179,13 @@ func (s *shareServer) Put(contentType string, body []byte) (link, path string) {
 	s.files[path] = sharedFile{contentType: contentType, body: body}
 	s.mu.Unlock()
 	return "https://" + firmPublicHost + path, path
+}
+
+// SingleUse makes the link at path answer 410 after its first read, as CORE-44 does.
+func (s *shareServer) SingleUse(path string) {
+	s.mu.Lock()
+	s.single[path] = true
+	s.mu.Unlock()
 }
 
 func (s *shareServer) Hits(path string) int {

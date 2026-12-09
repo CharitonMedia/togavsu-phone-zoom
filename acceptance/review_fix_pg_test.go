@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -123,5 +124,45 @@ func TestSameRequestIDFromTwoSenders(t *testing.T) {
 	}
 	if n := k.moduleCount(`SELECT count(*) FROM contract_answers WHERE request_id=$1`, requestID); n != 2 {
 		t.Fatalf("%d stored answers for the request_id, want one per sender", n)
+	}
+}
+
+// MOD-ZSM-03 with an outage: a send whose picture was read but which Zoom
+// couldn't take answers unavailable naming the outage and the spent link. The
+// retry of the same request reads the link (now spent) and says why the file has
+// to be attached again, instead of only "link expired". No file bytes or link
+// are kept for it.
+func TestSendOutageAfterMediaReadNamesTheOutage(t *testing.T) {
+	k := installedSMS(t)
+	link, path := k.share.Put("image/png", []byte("\x89PNG\r\n\x1a\nsynthetic-outage-photo"))
+	k.share.SingleUse(path)
+	requestID := uuid.NewString()
+	input := map[string]any{"provider_number_id": firmUserNumber, "to_e164": clientNumber, "body": "Here is the photo.", "media": []string{link}}
+	k.fake.FailOnce("/phone/sms/messages", http.StatusServiceUnavailable)
+	first := k.smsCall("send", requestID, input)
+	msg, _ := first["error"].(map[string]any)["message"].(string)
+	if errorCode(first) != "unavailable" || !strings.Contains(msg, "Zoom is unavailable") || !strings.Contains(msg, "attach the file again") {
+		t.Fatalf("first answer %v", first)
+	}
+	retry := k.smsCall("send", requestID, input)
+	msg, _ = retry["error"].(map[string]any)["message"].(string)
+	if errorCode(retry) != "not_found" || !strings.Contains(msg, "Zoom was unavailable when this text was first sent") {
+		t.Fatalf("retry answer %v", retry)
+	}
+	// A different request whose link has simply expired keeps the plain message.
+	other := k.smsCall("send", uuid.NewString(), input)
+	msg, _ = other["error"].(map[string]any)["message"].(string)
+	if errorCode(other) != "not_found" || strings.Contains(msg, "unavailable") {
+		t.Fatalf("expired link on a new request answered %v", other)
+	}
+	if n := len(k.fake.SentSMS()); n != 0 {
+		t.Fatalf("%d texts sent", n)
+	}
+	var kept string
+	if err := k.ModuleDB("phone-zoom").QueryRow(`SELECT coalesce(string_agg(sender||' '||request_id, ' '),'') FROM sms_send_outages`).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept != smsFixtureID+" "+requestID || strings.Contains(kept, strings.TrimPrefix(path, "/share/f/")) {
+		t.Fatalf("outage notes %q", kept)
 	}
 }
