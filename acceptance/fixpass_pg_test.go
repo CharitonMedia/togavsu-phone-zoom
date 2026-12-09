@@ -493,7 +493,7 @@ func TestArtifactsTranscriptsSummaryAndOutages(t *testing.T) {
 			k.fake.Fail(tc.path, 0)
 		}
 	}
-	if k.moduleCount(`SELECT count(*) FROM contract_request_ids`) != 0 {
+	if k.moduleCount(`SELECT (SELECT count(*) FROM contract_answers)+(SELECT count(*) FROM contract_request_ids)`) != 0 {
 		t.Fatal("fetch results retained")
 	}
 }
@@ -644,7 +644,7 @@ func TestSideEffectReceiptsRetentionAndUnavailable(t *testing.T) {
 	}
 	k.fake.Fail("/users/zu_jordan_testwell/meetings", 500)
 	assertError(t, call(), "unavailable")
-	if k.moduleCount(`SELECT count(*) FROM contract_request_ids`) != 0 {
+	if k.moduleCount(`SELECT (SELECT count(*) FROM contract_answers)+(SELECT count(*) FROM contract_request_ids)`) != 0 {
 		t.Fatal("unavailable response retained")
 	}
 	k.fake.Fail("/users/zu_jordan_testwell/meetings", 0)
@@ -655,8 +655,11 @@ func TestSideEffectReceiptsRetentionAndUnavailable(t *testing.T) {
 	if _, err := k.ModuleDB("phone-zoom").Exec(`INSERT INTO contract_request_ids(request_id,operation,result,created_at)VALUES($1,'phone/backfill','{}',now()-interval '8 days')`, uuid.NewString()); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := k.ModuleDB("phone-zoom").Exec(`INSERT INTO contract_answers(sender,request_id,operation,result,created_at)VALUES('phone',$1,'phone/backfill','{}',now()-interval '8 days')`, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
 	call()
-	if k.moduleCount(`SELECT count(*) FROM contract_request_ids WHERE created_at<now()-interval '7 days'`) != 0 {
+	if k.moduleCount(`SELECT (SELECT count(*) FROM contract_answers WHERE created_at<now()-interval '7 days')+(SELECT count(*) FROM contract_request_ids WHERE created_at<now()-interval '7 days')`) != 0 {
 		t.Fatal("old receipt not purged")
 	}
 	in := body["input"].(map[string]any)

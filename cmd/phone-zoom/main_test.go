@@ -36,7 +36,13 @@ func TestBuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.ModuleID != phonezoom.ID || v.Version != phonezoom.Version || len(ms) != 1 {
+	migrations := 0
+	for name := range files {
+		if strings.HasPrefix(name, "migrations/") {
+			migrations++
+		}
+	}
+	if v.ModuleID != phonezoom.ID || v.Version != phonezoom.Version || len(ms) != migrations {
 		t.Fatalf("verified %s %s with %d migrations", v.ModuleID, v.Version, len(ms))
 	}
 	pkg, err := modulekit.ReadPackage(v.Package)

@@ -101,7 +101,7 @@ func (s *Server) RunWorker(ctx context.Context) {
 					}
 				}
 				if s.c.DB != nil {
-					if _, e := s.c.DB.ExecContext(ctx, `DELETE FROM contract_request_ids WHERE created_at<$1`, s.now().Add(-time.Duration(contractRequestRetentionDays)*hoursPerDay)); e != nil && ctx.Err() == nil {
+					if e := s.purgeContractAnswers(ctx); e != nil && ctx.Err() == nil {
 						s.c.Log.Printf("phone-zoom: receipt cleanup: %v", e)
 					}
 				}

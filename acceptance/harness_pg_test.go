@@ -53,6 +53,10 @@ type kit struct {
 	sms        *smsConsumer
 	smsFixture []byte
 	share      *shareServer
+
+	// moduleSecret is phone-zoom's webhook secret, so a test can post a forged or
+	// mismatched contract call straight to the module (the core never would).
+	moduleSecret string
 }
 
 type testCreds struct {
@@ -196,6 +200,7 @@ func newKit(t *testing.T) *kit {
 			DownloadOrigins: []string{fake.URL},
 		})
 		k.server = srv
+		k.moduleSecret = m.WebhookSecret
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() { defer close(done); srv.RunWorker(ctx) }()

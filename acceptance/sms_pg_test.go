@@ -690,6 +690,7 @@ func TestSMSKeepsSecretsAndShareLinksOut(t *testing.T) {
 	tables := map[string]string{
 		"webhook_inbox":        `SELECT coalesce(string_agg(payload::text||status_detail, ' '),'') FROM webhook_inbox`,
 		"contract_request_ids": `SELECT coalesce(string_agg(coalesce(result::text,''), ' '),'') FROM contract_request_ids`,
+		"contract_answers":     `SELECT coalesce(string_agg(sender||' '||request_id||' '||coalesce(result::text,''), ' '),'') FROM contract_answers`,
 		"artifact_locations":   `SELECT coalesce(string_agg(ref||download_url, ' '),'') FROM artifact_locations`,
 	}
 	for name, q := range tables {
