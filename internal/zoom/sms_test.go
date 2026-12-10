@@ -1,7 +1,9 @@
 package zoom
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -181,5 +183,53 @@ func TestMapSMSStatusAtCarrierRecord(t *testing.T) {
 	refused := wrap(SMSRefusedEvent, map[string]any{"provider_message_id": "refused-1", "error_code": "33114"})
 	if got, ok := MapSMSEvents(SMSRefusedEvent, refused)[0].Data["status_at"]; !ok || got != "" {
 		t.Fatalf("refusal status_at %v %v", got, ok)
+	}
+}
+
+// The inbox keeps no attachment address: StripSMSAttachmentURLs takes download_url
+// and file_url off every attachment of a texting webhook, keeps the attachment
+// and every other field with numbers exact, and returns each inbound attachment's
+// address under its media_ref for artifact_locations. A body with no address
+// comes back unchanged, and SMSAttachmentRefs still finds the refs by id.
+func TestStripSMSAttachmentURLs(t *testing.T) {
+	raw := []byte(`{"event":"phone.sms_received","event_ts":1765292645123,"payload":{"account_id":"a","object":{"message_id":"m","message":"Hi",` +
+		`"attachments":[{"id":"att-1","name":"photo.jpg","size":12,"type":"JPG","download_url":"https://zoom.us/v2/download/sms/att-1"},{"id":"att-2","file_url":"https://file.zoom.us/f/att-2?access_token=x"}]}}}`)
+	out, locations, err := StripSMSAttachmentURLs("phone.sms_received", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "download_url") || strings.Contains(string(out), "file_url") || strings.Contains(string(out), "zoom.us") {
+		t.Fatalf("addresses kept: %s", out)
+	}
+	if !strings.Contains(string(out), `"event_ts":1765292645123`) || !strings.Contains(string(out), `"id":"att-1"`) || !strings.Contains(string(out), `"name":"photo.jpg"`) || !strings.Contains(string(out), `"id":"att-2"`) {
+		t.Fatalf("other fields changed: %s", out)
+	}
+	if len(locations) != 2 || locations[SMSAttachmentRefPrefix+"att-1"] != "https://zoom.us/v2/download/sms/att-1" || locations[SMSAttachmentRefPrefix+"att-2"] != "https://file.zoom.us/f/att-2?access_token=x" {
+		t.Fatalf("locations %v", locations)
+	}
+	var full map[string]any
+	if err := json.Unmarshal(out, &full); err != nil {
+		t.Fatal(err)
+	}
+	if refs := SMSAttachmentRefs("phone.sms_received", full); strings.Join(refs, " ") != SMSAttachmentRefPrefix+"att-1 "+SMSAttachmentRefPrefix+"att-2" {
+		t.Fatalf("refs %v", refs)
+	}
+	if len(SMSAttachmentURLs("phone.sms_received", full)) != 0 {
+		t.Fatal("the stripped body still gives addresses")
+	}
+
+	sent := []byte(`{"event":"phone.sms_sent","payload":{"object":{"message_id":"m2","attachments":[{"id":"att-3","download_url":"https://zoom.us/v2/download/sms/att-3"}]}}}`)
+	out, locations, err = StripSMSAttachmentURLs("phone.sms_sent", sent)
+	if err != nil || strings.Contains(string(out), "download_url") || len(locations) != 0 {
+		t.Fatalf("sent: %s %v %v", out, locations, err)
+	}
+
+	plain := []byte(`{"event":"phone.sms_received","payload":{"object":{"message_id":"m3","message":"No picture"}}}`)
+	out, locations, err = StripSMSAttachmentURLs("phone.sms_received", plain)
+	if err != nil || string(out) != string(plain) || len(locations) != 0 {
+		t.Fatalf("plain: %s %v %v", out, locations, err)
+	}
+	if _, _, err := StripSMSAttachmentURLs("phone.sms_received", []byte(`not json`)); err == nil {
+		t.Fatal("a body that isn't JSON was read")
 	}
 }

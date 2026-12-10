@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -191,6 +192,65 @@ func TestCarrierRecordOnReceivedPictureOnly(t *testing.T) {
 	}
 	if n := k.moduleCount(`SELECT count(*) FROM carrier_records`); n != 0 {
 		t.Fatalf("%d carrier records kept after the event went out", n)
+	}
+}
+
+// The inbox keeps no attachment address: a signed text whose attachments carry
+// Zoom's download_url and file_url is stored in webhook_inbox with each attachment
+// kept but its addresses taken out, and the address the media operation needs is
+// in artifact_locations, the one copy. A repeat of the same bytes still dedupes,
+// the text goes out with its media_ref, the media operation fetches the picture
+// from artifact_locations, and the purge after sms_inbox_days removes that copy
+// by the attachment's id.
+func TestInboxKeepsNoAttachmentAddress(t *testing.T) {
+	k := installedSMS(t)
+	download := k.fake.SMSAttachmentURL("att-inbox-photo")
+	fileURL := k.fake.URL + "/v2/files/att-inbox-photo?access_token=" + uuid.NewString()
+	att := map[string]any{"id": "att-inbox-photo", "name": "photo.png", "size": 9, "type": "PNG", "download_url": download, "file_url": fileURL}
+	body := smsWebhook("phone.sms_received", inboundObject(k, "msg-inbox-photo", att), time.Now().UnixMilli())
+	k.want(k.postZoomSigned(body), http.StatusOK)
+	k.want(k.postZoomSigned(body), http.StatusOK)
+	if n := k.moduleCount(`SELECT count(*) FROM webhook_inbox WHERE event_name='phone.sms_received'`); n != 1 {
+		t.Fatalf("%d inbox rows for one delivery and its repeat", n)
+	}
+	var stored string
+	if err := k.ModuleDB(phonezoom.ID).QueryRow(`SELECT payload::text FROM webhook_inbox WHERE event_name='phone.sms_received'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{download, fileURL, "download_url", "file_url", "access_token", k.fake.URL} {
+		if strings.Contains(stored, gone) {
+			t.Fatalf("the inbox payload holds %q: %s", gone, stored)
+		}
+	}
+	if !strings.Contains(stored, `"att-inbox-photo"`) || !strings.Contains(stored, `"photo.png"`) || !strings.Contains(stored, "msg-inbox-photo") {
+		t.Fatalf("the inbox payload lost the attachment or the text: %s", stored)
+	}
+	var location string
+	if err := k.ModuleDB(phonezoom.ID).QueryRow(`SELECT download_url FROM artifact_locations WHERE ref='sms-attachment:att-inbox-photo'`).Scan(&location); err != nil || location != download {
+		t.Fatalf("artifact_locations holds %q, %v; want the download_url", location, err)
+	}
+
+	k.drainSMS()
+	got := k.waitSMS(zoom.SMSEventReceived, 1)
+	data := got[0]["data"].(map[string]any)
+	if refs, _ := data["media_refs"].([]any); len(refs) != 1 || refs[0] != "sms-attachment:att-inbox-photo" {
+		t.Fatalf("media_refs %v", data["media_refs"])
+	}
+	png := []byte("\x89PNG\r\n\x1a\nsynthetic-inbox-photo")
+	k.fake.SetSMSAttachment("att-inbox-photo", "image/png", png)
+	media := result(t, k.smsCall("media", uuid.NewString(), map[string]any{"media_ref": "sms-attachment:att-inbox-photo"}))
+	if media["content_type"] != "image/png" || media["bytes_base64"] != base64.StdEncoding.EncodeToString(png) {
+		t.Fatalf("media %v", media)
+	}
+
+	if _, err := k.ModuleDB(phonezoom.ID).Exec(`UPDATE webhook_inbox SET received_at=now()-interval '31 days' WHERE event_name='phone.sms_received'`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := k.server.PurgeSMSInbox(context.Background()); err != nil || n != 1 {
+		t.Fatalf("purged %d rows, %v; want 1", n, err)
+	}
+	if n := k.moduleCount(`SELECT count(*) FROM artifact_locations WHERE ref='sms-attachment:att-inbox-photo'`); n != 0 {
+		t.Fatal("the purge kept the attachment address")
 	}
 }
 

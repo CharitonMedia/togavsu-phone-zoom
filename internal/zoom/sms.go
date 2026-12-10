@@ -1,6 +1,8 @@
 package zoom
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -62,6 +64,59 @@ func SMSAttachmentURLs(event string, full map[string]any) map[string]string {
 		}
 	}
 	return out
+}
+
+// smsAttachmentAddressKeys are the keys on a texting attachment whose value opens
+// the file at Zoom.
+var smsAttachmentAddressKeys = []string{"download_url", "file_url"}
+
+// StripSMSAttachmentURLs takes Zoom's attachment addresses (download_url and
+// file_url) out of a texting webhook before the module keeps it in its inbox.
+// It returns the body to store and, for phone.sms_received, each attachment's
+// address under its media_ref, which the caller keeps in artifact_locations: the
+// one copy the media operation reads. A body with no address comes back as it
+// was. Numbers keep their exact digits.
+func StripSMSAttachmentURLs(event string, raw []byte) ([]byte, map[string]string, error) {
+	var full map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&full); err != nil {
+		return nil, nil, err
+	}
+	locations := SMSAttachmentURLs(event, full)
+	stripped := false
+	for _, a := range smsAttachments(payloadObject(full)) {
+		for _, k := range smsAttachmentAddressKeys {
+			if _, ok := a[k]; ok {
+				delete(a, k)
+				stripped = true
+			}
+		}
+	}
+	if !stripped {
+		return raw, locations, nil
+	}
+	out, err := json.Marshal(full)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, locations, nil
+}
+
+// SMSAttachmentRefs lists the media_ref of each attachment on an inbound text,
+// with or without its address, so a purge finds the artifact_locations rows of a
+// stored webhook whose addresses were taken out.
+func SMSAttachmentRefs(event string, full map[string]any) []string {
+	refs := []string{}
+	if event != "phone.sms_received" {
+		return refs
+	}
+	for _, a := range smsAttachments(payloadObject(full)) {
+		if id := firstString(a, "id", "file_id"); id != "" {
+			refs = append(refs, SMSAttachmentRefPrefix+id)
+		}
+	}
+	return refs
 }
 
 // MapSMSEvents turns a Zoom SMS webhook (or the module's own refusal row) into

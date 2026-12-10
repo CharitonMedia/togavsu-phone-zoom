@@ -108,6 +108,18 @@ func (s *Server) insertInboxAt(ctx context.Context, event string, raw []byte, ve
 	if err := json.Unmarshal(raw, &full); err != nil {
 		return false, err
 	}
+	// A text's attachment addresses don't stay in the inbox: they go to
+	// artifact_locations, the one copy the media operation reads, and the stored
+	// payload keeps the attachment without them. The digest above is of the bytes
+	// as received, so a retry still dedupes.
+	stored := raw
+	var locations map[string]string
+	if zoom.IsSMSEvent(event) {
+		var err error
+		if stored, locations, err = zoom.StripSMSAttachmentURLs(event, raw); err != nil {
+			return false, err
+		}
+	}
 	tx, err := s.c.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -116,13 +128,20 @@ func (s *Server) insertInboxAt(ctx context.Context, event string, raw []byte, ve
 	id := uuid.NewString()
 	res, err := tx.ExecContext(ctx, `INSERT INTO webhook_inbox(id,delivery_key,received_at,event_name,zoom_object_id,signature_ok,status,status_detail,payload,backfilled,next_attempt_at)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$3) ON CONFLICT(delivery_key) WHERE signature_ok DO NOTHING`,
-		id, key, at, event, zoomObjectID(full), verified, status, reason, string(raw), backfilled)
+		id, key, at, event, zoomObjectID(full), verified, status, reason, string(stored), backfilled)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, err
+	}
+	if n > int64(zero) {
+		for ref, location := range locations {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO artifact_locations(ref,download_url)VALUES($1,$2) ON CONFLICT(ref) DO UPDATE SET download_url=EXCLUDED.download_url`, ref, location); err != nil {
+				return false, err
+			}
+		}
 	}
 	if n > int64(zero) && record != nil {
 		b, err := json.Marshal(record)

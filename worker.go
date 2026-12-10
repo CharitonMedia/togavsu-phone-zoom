@@ -173,9 +173,9 @@ func (s *Server) purgeSMSInbox(ctx context.Context, settings map[string]string) 
 		if json.Unmarshal(raw, &full) != nil {
 			continue
 		}
-		for ref := range zoom.SMSAttachmentURLs(event, full) {
-			refs = append(refs, ref)
-		}
+		// The stored payload keeps each attachment's id but not its address, so the
+		// refs come from the ids.
+		refs = append(refs, zoom.SMSAttachmentRefs(event, full)...)
 	}
 	if err := rows.Err(); err != nil {
 		return zero, err
@@ -270,6 +270,9 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 			isFirm = func(e164 string) bool { return firm[e164] }
 		}
 		events = zoom.MapSMSEventsFor(event, full, isFirm)
+		// The inbox stores a text without its attachment addresses, which went to
+		// artifact_locations when it arrived; a row stored before that change still
+		// carries them, and they're kept here as before.
 		locations = zoom.SMSAttachmentURLs(event, full)
 		if pushErr != nil {
 			events = nil

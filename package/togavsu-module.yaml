@@ -2,7 +2,7 @@
 # and Zoom Phone texting to the texting module (docs/SPEC.md §9, batch 3).
 id: phone-zoom
 name: Zoom
-version: "1.1.0"
+version: "1.2.0"
 author: Chariton Media
 homepage: https://github.com/CharitonMedia/togavsu-phone-zoom
 license: Same as Togavsu
