@@ -2,7 +2,9 @@ package phonezoom
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -66,6 +68,11 @@ func TestWebhookRecordKeepsOnlyCarrierHeaders(t *testing.T) {
 	if rec.Source != "webhook" || !rec.SignatureVerified || rec.ReceivedAt != "2026-12-09T21:04:05Z" {
 		t.Fatalf("record: %+v", rec)
 	}
+	// A body with no media is kept byte for byte: redacted is [] and the hash is
+	// the original's.
+	if rec.Redacted == nil || len(rec.Redacted) != 0 || !strings.Contains(string(b), `"redacted":[]`) || rec.PayloadSHA256 != sha256Hex(raw) {
+		t.Fatalf("record: %+v", rec)
+	}
 	if r := srv.webhookRecord("phone.sms_sent", at, h, raw, false); r == nil || r.SignatureVerified {
 		t.Fatalf("a failed check must read false: %+v", r)
 	}
@@ -84,13 +91,103 @@ func TestCarrierRecordSizeLimit(t *testing.T) {
 	srv := New(Config{Log: log.New(&logs, "", 0)})
 	marker := "Avery Sample " + uuid.NewString()
 	over := []byte(marker + strings.Repeat("x", 256*1024))
-	if rec := srv.newCarrierRecord(sourceWebhook, "phone.sms_received webhook", time.Now(), http.Header{}, webhookRecordHeaders, over, true); rec != nil {
+	if rec := srv.newCarrierRecord(sourceWebhook, "phone.sms_received webhook", time.Now(), http.Header{}, webhookRecordHeaders, over, true, nil); rec != nil {
 		t.Fatal("a record over the limit")
 	}
 	if !strings.Contains(logs.String(), "carrier record left out") || strings.Contains(logs.String(), marker) {
 		t.Fatalf("log: %s", logs.String())
 	}
-	if rec := srv.newCarrierRecord(sourceAPIResponse, "send answer", time.Now(), http.Header{}, apiResponseRecordHeaders, bytes.Repeat([]byte("x"), 256*1024), false); rec == nil || rec.SignatureVerified {
+	if rec := srv.newCarrierRecord(sourceAPIResponse, "send answer", time.Now(), http.Header{}, apiResponseRecordHeaders, []byte(`{"message":"`+strings.Repeat("x", 256*1024-len(`{"message":""}`))+`"}`), false, nil); rec == nil || rec.SignatureVerified {
 		t.Fatalf("a body at the limit: %+v", rec)
+	}
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// Carrier records: a phone.sms_received webhook whose attachments carry Zoom's
+// download_url and file_url, and a send answer that repeats the send's share link,
+// get a record that holds no address from the input. Each is replaced with
+// [removed], listed in redacted, and payload_sha256 is the hash of the original
+// bytes. signature_verified is the check made on the original bytes. The log names
+// no address.
+func TestCarrierRecordRemovesMediaAddresses(t *testing.T) {
+	var logs bytes.Buffer
+	srv := New(Config{Log: log.New(&logs, "", 0)})
+	download := "https://zoom.us/v2/download/sms/" + uuid.NewString() + "?access_token=" + uuid.NewString()
+	fileURL := "https://file.zoom.us/file/" + uuid.NewString()
+	share := "https://firm.example/files/share/" + uuid.NewString() + "?token=" + uuid.NewString()
+	hook := []byte(`{"event":"phone.sms_received","event_ts":1765292645000,"payload":{"account_id":"acct","object":{"message_id":"m-1","message":"",` +
+		`"attachments":[{"id":"att-1","name":"photo.jpg","size":14,"type":"JPG","download_url":"` + download + `"},{"id":"att-2","type":"PNG","file_url":"` + fileURL + `"}]}}}`)
+	answer := []byte(`{"message_id":"m-2","session_id":"s-2","attachments":[{"url":"` + share + `"}]}`)
+	h := http.Header{"Content-Type": {"application/json"}, "X-Zm-Trackingid": {"v=2.0;rid=synthetic"}}
+
+	for _, c := range []struct {
+		name     string
+		rec      *carrierRecord
+		raw      []byte
+		addrs    []string
+		paths    []string
+		verified bool
+	}{
+		{"phone.sms_received", srv.webhookRecord("phone.sms_received", time.Now(), h, hook, true), hook, []string{download, fileURL},
+			[]string{"payload.object.attachments[0].download_url", "payload.object.attachments[1].file_url"}, true},
+		{"send answer", srv.newCarrierRecord(sourceAPIResponse, "send answer", time.Now(), h, apiResponseRecordHeaders, answer, false, []string{share}), answer, []string{share},
+			[]string{"attachments[0].url"}, false},
+	} {
+		if c.rec == nil {
+			t.Fatalf("%s: no record", c.name)
+		}
+		body, err := base64.StdEncoding.DecodeString(c.rec.PayloadBase64)
+		if err != nil || !json.Valid(body) {
+			t.Fatalf("%s: payload: %v", c.name, err)
+		}
+		for _, a := range c.addrs {
+			if strings.Contains(string(body), a) {
+				t.Fatalf("%s: the record holds %s", c.name, a)
+			}
+		}
+		if strings.Contains(string(body), "access_token") || strings.Contains(string(body), "token=") || strings.Contains(string(body), "https://") {
+			t.Fatalf("%s: an address is in the record: %s", c.name, body)
+		}
+		if strings.Join(c.rec.Redacted, "|") != strings.Join(c.paths, "|") {
+			t.Fatalf("%s: redacted %q, want %q", c.name, c.rec.Redacted, c.paths)
+		}
+		if c.rec.PayloadSHA256 != sha256Hex(c.raw) || c.rec.SignatureVerified != c.verified {
+			t.Fatalf("%s: record %+v", c.name, c.rec)
+		}
+		// Every other byte is as received: putting the addresses back gives the original.
+		restored := string(body)
+		for _, a := range c.addrs {
+			restored = strings.Replace(restored, `"[removed]"`, `"`+a+`"`, 1)
+		}
+		if restored != string(c.raw) {
+			t.Fatalf("%s: other bytes changed:\n%s\n%s", c.name, restored, c.raw)
+		}
+	}
+	for _, a := range []string{download, fileURL, share} {
+		if strings.Contains(logs.String(), a) {
+			t.Fatalf("log: %s", logs.String())
+		}
+	}
+}
+
+// Carrier records: a body that isn't JSON gets no record, since its media
+// addresses can't be found, and the log says so without the body.
+func TestCarrierRecordNullWhenNotJSON(t *testing.T) {
+	var logs bytes.Buffer
+	srv := New(Config{Log: log.New(&logs, "", 0)})
+	marker := "Avery Sample " + uuid.NewString()
+	raw := []byte(`<html>` + marker + ` https://zoom.us/v2/download/sms/a?access_token=x</html>`)
+	if rec := srv.webhookRecord("phone.sms_received", time.Now(), http.Header{}, raw, true); rec != nil {
+		t.Fatalf("a record for a body that isn't JSON: %+v", rec)
+	}
+	if rec := srv.newCarrierRecord(sourceAPIResponse, "send answer", time.Now(), http.Header{}, apiResponseRecordHeaders, raw, false, nil); rec != nil {
+		t.Fatalf("a send record for a body that isn't JSON: %+v", rec)
+	}
+	if !strings.Contains(logs.String(), "carrier record left out") || strings.Contains(logs.String(), marker) || strings.Contains(logs.String(), "access_token") {
+		t.Fatalf("log: %s", logs.String())
 	}
 }

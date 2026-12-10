@@ -116,8 +116,10 @@ type zoomAttachment struct {
 
 // sendSMS posts one text through Zoom's SMS send API as the number's user or shared
 // line. It returns Zoom's answer as its carrier record too; a refusal's record is
-// on the zoomAPIError.
-func (s *Server) sendSMS(ctx context.Context, from smsNumber, to, body string, attachments []zoomAttachment) (string, *carrierRecord, error) {
+// on the zoomAPIError. shareLinks are the send's CORE-44 links, which the module
+// has already read into attachments; any of them Zoom repeats is removed from the
+// record.
+func (s *Server) sendSMS(ctx context.Context, from smsNumber, to, body string, attachments []zoomAttachment, shareLinks []string) (string, *carrierRecord, error) {
 	in := map[string]any{
 		"message":    body,
 		"sender":     map[string]string{"user_id": from.AssigneeID, "phone_number": from.E164},
@@ -134,7 +136,7 @@ func (s *Server) sendSMS(ctx context.Context, from smsNumber, to, body string, a
 	if err != nil {
 		return "", nil, err
 	}
-	record := s.newCarrierRecord(sourceAPIResponse, "send answer", s.now(), resp.Header, apiResponseRecordHeaders, raw, false)
+	record := s.newCarrierRecord(sourceAPIResponse, "send answer", s.now(), resp.Header, apiResponseRecordHeaders, raw, false, shareLinks)
 	if resp.StatusCode < httpOK || resp.StatusCode >= three*hundred {
 		return "", nil, &zoomAPIError{Status: resp.StatusCode, Body: raw, Record: record}
 	}
@@ -442,7 +444,7 @@ func (s *Server) contractSMSSend(w http.ResponseWriter, r *http.Request) {
 			}
 			attachments = append(attachments, a)
 		}
-		id, record, err := s.sendSMS(ctx, *from, in.ToE164, in.Body, attachments)
+		id, record, err := s.sendSMS(ctx, *from, in.ToE164, in.Body, attachments, in.Media)
 		ze, refused := smsRefusal(err)
 		if err != nil && !refused {
 			err = smsSendError(err)

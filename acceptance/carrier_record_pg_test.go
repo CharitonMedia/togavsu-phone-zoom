@@ -2,7 +2,10 @@ package acceptance
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -57,6 +60,62 @@ func recordHeaders(t *testing.T, rec map[string]any, allowed ...string) map[stri
 	return out
 }
 
+// recordHash checks payload_sha256 is the hash of the original bytes and returns
+// the record's redacted paths.
+func recordHash(t *testing.T, rec map[string]any, original []byte) []string {
+	t.Helper()
+	sum := sha256.Sum256(original)
+	if rec["payload_sha256"] != hex.EncodeToString(sum[:]) {
+		t.Fatalf("payload_sha256 %v isn't the hash of the original bytes", rec["payload_sha256"])
+	}
+	list, ok := rec["redacted"].([]any)
+	if !ok {
+		t.Fatalf("redacted isn't a list: %v", rec["redacted"])
+	}
+	out := make([]string, 0, len(list))
+	for _, p := range list {
+		out = append(out, p.(string))
+	}
+	return out
+}
+
+// storedRecordPayloads decodes the payload of every record waiting in
+// carrier_records, so a check sees the bytes and not their base64.
+func storedRecordPayloads(t *testing.T, k *kit) []string {
+	t.Helper()
+	rows, err := k.ModuleDB(phonezoom.ID).Query(`SELECT record->>'payload_base64' FROM carrier_records`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var b64 string
+		if err := rows.Scan(&b64); err != nil {
+			t.Fatal(err)
+		}
+		b, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, string(b))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// jsonString is s as encoding/json writes it, which escapes & as \u0026.
+func jsonString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func rfc3339(t *testing.T, what string, v any) time.Time {
 	t.Helper()
 	s, _ := v.(string)
@@ -70,10 +129,13 @@ func rfc3339(t *testing.T, what string, v any) time.Time {
 var zoomWebhookHeaders = []string{"x-zm-signature", "x-zm-request-timestamp", "content-type", "date", "x-zm-trackingid"}
 
 // MOD-ZSM-02 with carrier records: a signed picture-only text becomes
-// message.received with body "" and its carrier record: the exact webhook bytes,
-// Zoom's signing headers only (Zoom's verification token in Authorization and a
-// cookie are absent), and signature_verified true. The record isn't kept once
-// the event has gone out.
+// message.received with body "" and its carrier record: the webhook bytes with
+// the attachment's download_url replaced by [removed] and every other byte as
+// received, redacted naming payload.object.attachments[0].download_url,
+// payload_sha256 the hash of the original bytes, Zoom's signing headers only
+// (Zoom's verification token in Authorization and a cookie are absent), and
+// signature_verified true from the check on the original bytes. The stored record
+// is already redacted, and it isn't kept once the event has gone out.
 func TestCarrierRecordOnReceivedPictureOnly(t *testing.T) {
 	k := installedSMS(t)
 	att := map[string]any{"id": "att-avery-photo", "name": "photo.png", "size": 9, "type": "PNG", "download_url": k.fake.SMSAttachmentURL("att-avery-photo")}
@@ -86,6 +148,11 @@ func TestCarrierRecordOnReceivedPictureOnly(t *testing.T) {
 	k.want(k.NewClient().Raw("POST", "/hooks/"+phonezoom.ID+"/zoom", body,
 		"Content-Type", "application/json", "x-zm-signature", sig, "x-zm-request-timestamp", ts,
 		"x-zm-trackingid", "v=2.0;clid=us06;rid=WEB_synthetic", "Authorization", token, "Cookie", "session="+cookie), http.StatusOK)
+	download := att["download_url"].(string)
+	stored := storedRecordPayloads(t, k)
+	if len(stored) != 1 || strings.Contains(stored[0], download) || !strings.Contains(stored[0], `"download_url":"[removed]"`) {
+		t.Fatalf("the stored carrier record isn't redacted: %q", stored)
+	}
 	k.drainSMS()
 	got := k.waitSMS(zoom.SMSEventReceived, 1)
 	data := got[0]["data"].(map[string]any)
@@ -98,8 +165,15 @@ func TestCarrierRecordOnReceivedPictureOnly(t *testing.T) {
 	if !present || rec == nil {
 		t.Fatalf("no carrier record: %v", data)
 	}
-	if !bytes.Equal(recordPayload(t, rec), body) {
-		t.Fatal("the record's payload isn't the exact webhook bytes")
+	payload := recordPayload(t, rec)
+	if strings.Contains(string(payload), download) || strings.Contains(string(payload), "/download/") {
+		t.Fatalf("the record holds the attachment address: %s", payload)
+	}
+	if !bytes.Equal(payload, bytes.Replace(body, []byte(jsonString(t, download)), []byte(`"[removed]"`), 1)) {
+		t.Fatalf("the record's payload isn't the webhook bytes with only the address removed:\n%s", payload)
+	}
+	if paths := recordHash(t, rec, body); len(paths) != 1 || paths[0] != "payload.object.attachments[0].download_url" {
+		t.Fatalf("redacted: %q", paths)
 	}
 	h := recordHeaders(t, rec, zoomWebhookHeaders...)
 	if h["x-zm-signature"] != sig || h["x-zm-request-timestamp"] != ts || !strings.HasPrefix(h["content-type"], "application/json") {
@@ -139,6 +213,9 @@ func TestCarrierRecordOnSendAndStatus(t *testing.T) {
 	if len(answers) != 1 || !bytes.Equal(recordPayload(t, rec), answers[0]) {
 		t.Fatal("the send record isn't the fake's answer")
 	}
+	if paths := recordHash(t, rec, answers[0]); len(paths) != 0 {
+		t.Fatalf("a send answer without media has redacted %q", paths)
+	}
 	h := recordHeaders(t, rec, "content-type", "date", "x-zm-trackingid")
 	if h["content-type"] != "application/json" || h["date"] == "" || h["x-zm-trackingid"] == "" {
 		t.Fatalf("send headers: %v", h)
@@ -169,6 +246,9 @@ func TestCarrierRecordOnSendAndStatus(t *testing.T) {
 		t.Fatalf("status record: %v", d["carrier_record"])
 	}
 	recordHeaders(t, srec, zoomWebhookHeaders...)
+	if paths := recordHash(t, srec, sentHook); len(paths) != 0 {
+		t.Fatalf("a status webhook without media has redacted %q", paths)
+	}
 
 	// No date_time and no event_ts: status_at is when the webhook arrived.
 	before := time.Now().Add(-time.Second)
@@ -202,6 +282,34 @@ func TestCarrierRecordOnRefusal(t *testing.T) {
 		t.Fatalf("refusal status carrier_record: %v", d)
 	}
 	rfc3339(t, "status_at", d["status_at"])
+}
+
+// Carrier records and share links: phone-zoom reads each share link itself and
+// uploads the bytes to Zoom, so Zoom's answer to a send with a picture never holds
+// the link. The record is Zoom's answer with redacted [], and the link is in no
+// response, event, table or log.
+func TestCarrierRecordSendWithPicture(t *testing.T) {
+	k := installedSMS(t)
+	link, path := k.share.Put("image/png", []byte("\x89PNG\r\n\x1a\nsynthetic-notice-photo"))
+	first := k.smsCall("send", uuid.NewString(), map[string]any{"provider_number_id": firmUserNumber, "to_e164": clientNumber, "body": "The notice", "media": []string{link}})
+	res := result(t, first)
+	rec, present := carrierRecordOf(t, res)
+	if !present || rec == nil {
+		t.Fatalf("send has no carrier record: %v", res)
+	}
+	answers := k.fake.SMSSendAnswers()
+	if len(answers) != 1 || !bytes.Equal(recordPayload(t, rec), answers[0]) {
+		t.Fatal("the send record isn't the fake's answer")
+	}
+	if paths := recordHash(t, rec, answers[0]); len(paths) != 0 {
+		t.Fatalf("redacted %q", paths)
+	}
+	if hits := k.share.Hits(path); hits != 1 {
+		t.Fatalf("share link read %d times, want once", hits)
+	}
+	if all := mustJSON(t, first); strings.Contains(all, link) || strings.Contains(k.logs.String(), link) || strings.Contains(string(recordPayload(t, rec)), link) {
+		t.Fatal("the share link got out")
+	}
 }
 
 // Carrier records: a webhook body over 256 KiB goes out with carrier_record null,
