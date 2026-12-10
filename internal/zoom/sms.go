@@ -1,6 +1,8 @@
 package zoom
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -62,6 +64,59 @@ func SMSAttachmentURLs(event string, full map[string]any) map[string]string {
 		}
 	}
 	return out
+}
+
+// smsAttachmentAddressKeys are the keys on a texting attachment whose value opens
+// the file at Zoom.
+var smsAttachmentAddressKeys = []string{"download_url", "file_url"}
+
+// StripSMSAttachmentURLs takes Zoom's attachment addresses (download_url and
+// file_url) out of a texting webhook before the module keeps it in its inbox.
+// It returns the body to store and, for phone.sms_received, each attachment's
+// address under its media_ref, which the caller keeps in artifact_locations: the
+// one copy the media operation reads. A body with no address comes back as it
+// was. Numbers keep their exact digits.
+func StripSMSAttachmentURLs(event string, raw []byte) ([]byte, map[string]string, error) {
+	var full map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&full); err != nil {
+		return nil, nil, err
+	}
+	locations := SMSAttachmentURLs(event, full)
+	stripped := false
+	for _, a := range smsAttachments(payloadObject(full)) {
+		for _, k := range smsAttachmentAddressKeys {
+			if _, ok := a[k]; ok {
+				delete(a, k)
+				stripped = true
+			}
+		}
+	}
+	if !stripped {
+		return raw, locations, nil
+	}
+	out, err := json.Marshal(full)
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, locations, nil
+}
+
+// SMSAttachmentRefs lists the media_ref of each attachment on an inbound text,
+// with or without its address, so a purge finds the artifact_locations rows of a
+// stored webhook whose addresses were taken out.
+func SMSAttachmentRefs(event string, full map[string]any) []string {
+	refs := []string{}
+	if event != "phone.sms_received" {
+		return refs
+	}
+	for _, a := range smsAttachments(payloadObject(full)) {
+		if id := firstString(a, "id", "file_id"); id != "" {
+			refs = append(refs, SMSAttachmentRefPrefix+id)
+		}
+	}
+	return refs
 }
 
 // MapSMSEvents turns a Zoom SMS webhook (or the module's own refusal row) into
@@ -126,28 +181,33 @@ func MapSMSEventsFor(event string, full map[string]any, isFirm func(string) bool
 		if status == "failed" || status == "undelivered" {
 			code, text = smsError(obj)
 		}
-		return []ContractEvent{statusEvent(id, status, code, text)}
+		return []ContractEvent{statusEvent(id, status, receivedAt(obj, full), code, text)}
 	case "phone.sms_sent_failed":
 		id := asString(obj["message_id"])
 		if id == "" {
 			return nil
 		}
 		code, text := smsError(obj)
-		return []ContractEvent{statusEvent(id, "failed", code, text)}
+		return []ContractEvent{statusEvent(id, "failed", receivedAt(obj, full), code, text)}
 	case SMSRefusedEvent:
 		id := asString(obj["provider_message_id"])
 		if id == "" {
 			return nil
 		}
-		return []ContractEvent{statusEvent(id, "failed", nullString(asString(obj["error_code"])), nullString(asString(obj["error_text"])))}
+		// Zoom gives no time for a refusal it answered at once; the module fills in
+		// when it received the answer.
+		return []ContractEvent{statusEvent(id, "failed", "", nullString(asString(obj["error_code"])), nullString(asString(obj["error_text"])))}
 	}
 	return nil
 }
 
-func statusEvent(id, status string, code, text any) ContractEvent {
+// statusEvent is message.status. statusAt is Zoom's time for the status, or ""
+// when Zoom gives none and the module fills in the webhook's receive time.
+func statusEvent(id, status, statusAt string, code, text any) ContractEvent {
 	return ContractEvent{Type: SMSEventStatus, Key: "status:" + id + ":" + status, Data: map[string]any{
 		"provider_message_id": id,
 		"status":              status,
+		"status_at":           statusAt,
 		"error_code":          code,
 		"error_text":          text,
 		// Zoom reports no per-message cost.
@@ -232,7 +292,8 @@ func firmNumber(obj map[string]any, isFirm func(string) bool) string {
 	return strings.TrimSpace(firstString(owner, "phone_number", "sms_number"))
 }
 
-// receivedAt passes Zoom's date_time through; with none, it uses event_ts.
+// receivedAt is Zoom's own time for a text event: date_time passed through, or
+// with none, event_ts. It is "" when Zoom gives neither.
 func receivedAt(obj, full map[string]any) string {
 	if at := asString(obj["date_time"]); at != "" {
 		return at

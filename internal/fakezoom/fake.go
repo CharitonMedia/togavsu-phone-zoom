@@ -137,6 +137,7 @@ type Server struct {
 	smsRefusals          map[string]smsRefusal // sender number → scripted refusal
 	sentSMS              []SentSMS
 	smsAttempts          int
+	smsAnswers           [][]byte
 }
 
 // Config supplies fake protocol responses from each test.

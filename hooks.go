@@ -18,6 +18,9 @@ import (
 
 // zoomHook is POST /hooks/zoom: verify before CRC or store, ACK, then process events.
 func (s *Server) zoomHook(w http.ResponseWriter, r *http.Request) {
+	// The receive time and the exact bytes are taken before anything is parsed, for
+	// a texting event's carrier record.
+	at := s.now()
 	raw, err := readBounded(r.Body, int64(maxBodyBytes))
 	if err != nil {
 		http.Error(w, "unreadable", http.StatusBadRequest)
@@ -70,7 +73,8 @@ func (s *Server) zoomHook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid Zoom signature or timestamp", http.StatusUnauthorized)
 		return
 	}
-	if _, err := s.insertInbox(r.Context(), event, raw, ok, reason, false); err != nil {
+	record := s.webhookRecord(event, at, r.Header, raw, ok)
+	if _, err := s.insertInboxAt(r.Context(), event, raw, ok, reason, false, at, record); err != nil {
 		s.c.Log.Printf("phone-zoom: inbox insert failed: %v", err)
 		http.Error(w, "Unable to store the webhook", http.StatusInternalServerError)
 		return
@@ -80,6 +84,14 @@ func (s *Server) zoomHook(w http.ResponseWriter, r *http.Request) {
 
 // insertInbox commits before acknowledgement. The raw-body digest dedupes verified retries; dismissed rows cannot block them.
 func (s *Server) insertInbox(ctx context.Context, event string, raw []byte, verified bool, reason string, backfilled bool) (bool, error) {
+	return s.insertInboxAt(ctx, event, raw, verified, reason, backfilled, s.now(), nil)
+}
+
+// insertInboxAt is insertInbox with the time the webhook was received and its
+// carrier record, committed together. A retry that dedupes keeps the first
+// delivery's record. The record waits in carrier_records only until the row's
+// contract event goes out.
+func (s *Server) insertInboxAt(ctx context.Context, event string, raw []byte, verified bool, reason string, backfilled bool, at time.Time, record *carrierRecord) (bool, error) {
 	if s.c.DB == nil {
 		return false, fmt.Errorf("module database is unavailable")
 	}
@@ -96,14 +108,51 @@ func (s *Server) insertInbox(ctx context.Context, event string, raw []byte, veri
 	if err := json.Unmarshal(raw, &full); err != nil {
 		return false, err
 	}
-	res, err := s.c.DB.ExecContext(ctx, `INSERT INTO webhook_inbox(id,delivery_key,received_at,event_name,zoom_object_id,signature_ok,status,status_detail,payload,backfilled,next_attempt_at)
+	// A text's attachment addresses don't stay in the inbox: they go to
+	// artifact_locations, the one copy the media operation reads, and the stored
+	// payload keeps the attachment without them. The digest above is of the bytes
+	// as received, so a retry still dedupes.
+	stored := raw
+	var locations map[string]string
+	if zoom.IsSMSEvent(event) {
+		var err error
+		if stored, locations, err = zoom.StripSMSAttachmentURLs(event, raw); err != nil {
+			return false, err
+		}
+	}
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	id := uuid.NewString()
+	res, err := tx.ExecContext(ctx, `INSERT INTO webhook_inbox(id,delivery_key,received_at,event_name,zoom_object_id,signature_ok,status,status_detail,payload,backfilled,next_attempt_at)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$3) ON CONFLICT(delivery_key) WHERE signature_ok DO NOTHING`,
-		uuid.NewString(), key, s.now(), event, zoomObjectID(full), verified, status, reason, string(raw), backfilled)
+		id, key, at, event, zoomObjectID(full), verified, status, reason, string(stored), backfilled)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n > int64(zero), err
+	if err != nil {
+		return false, err
+	}
+	if n > int64(zero) {
+		for ref, location := range locations {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO artifact_locations(ref,download_url)VALUES($1,$2) ON CONFLICT(ref) DO UPDATE SET download_url=EXCLUDED.download_url`, ref, location); err != nil {
+				return false, err
+			}
+		}
+	}
+	if n > int64(zero) && record != nil {
+		b, err := json.Marshal(record)
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO carrier_records(inbox_id,record) VALUES($1,$2::jsonb)`, id, string(b)); err != nil {
+			return false, err
+		}
+	}
+	return n > int64(zero), tx.Commit()
 }
 
 func zoomObjectID(full map[string]any) string {

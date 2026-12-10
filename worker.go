@@ -173,18 +173,33 @@ func (s *Server) purgeSMSInbox(ctx context.Context, settings map[string]string) 
 		if json.Unmarshal(raw, &full) != nil {
 			continue
 		}
-		for ref := range zoom.SMSAttachmentURLs(event, full) {
-			refs = append(refs, ref)
-		}
+		// The stored payload keeps each attachment's id but not its address, so the
+		// refs come from the ids.
+		refs = append(refs, zoom.SMSAttachmentRefs(event, full)...)
 	}
 	if err := rows.Err(); err != nil {
 		return zero, err
 	}
 	rows.Close()
+	now := s.now()
 	for _, ref := range refs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM artifact_locations WHERE ref=$1`, ref); err != nil {
+		res, err := tx.ExecContext(ctx, `DELETE FROM artifact_locations WHERE ref=$1`, ref)
+		if err != nil {
 			return zero, err
 		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return zero, err
+		}
+		// Texting never confirmed this one: media answers expired for it from now on.
+		if n > int64(zero) {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO sms_media_gone(ref,gone_at) VALUES($1,$2) ON CONFLICT(ref) DO NOTHING`, ref, now); err != nil {
+				return zero, err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_media_gone WHERE gone_at<$1`, now.Add(-time.Duration(days)*hoursPerDay)); err != nil {
+		return zero, err
 	}
 	return purged, tx.Commit()
 }
@@ -230,11 +245,12 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 	var raw []byte
 	var backfilled bool
 	var delivered int
-	query := `SELECT id,event_name,payload,backfilled,delivered_count FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
+	var receivedAt time.Time
+	query := `SELECT id,event_name,payload,backfilled,delivered_count,received_at FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
 	if smsOnly {
-		query = `SELECT id,event_name,payload,backfilled,delivered_count FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 AND starts_with(event_name,'phone.sms_') ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
+		query = `SELECT id,event_name,payload,backfilled,delivered_count,received_at FROM webhook_inbox WHERE status IN ('received','failed') AND next_attempt_at<=$1 AND starts_with(event_name,'phone.sms_') ORDER BY received_at,id FOR UPDATE SKIP LOCKED LIMIT 1`
 	}
-	err = tx.QueryRowContext(ctx, query, s.now()).Scan(&id, &event, &raw, &backfilled, &delivered)
+	err = tx.QueryRowContext(ctx, query, s.now()).Scan(&id, &event, &raw, &backfilled, &delivered, &receivedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -269,10 +285,18 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 			isFirm = func(e164 string) bool { return firm[e164] }
 		}
 		events = zoom.MapSMSEventsFor(event, full, isFirm)
+		// The inbox stores a text without its attachment addresses, which went to
+		// artifact_locations when it arrived; a row stored before that change still
+		// carries them, and they're kept here as before.
 		locations = zoom.SMSAttachmentURLs(event, full)
 		if pushErr != nil {
 			events = nil
 		}
+		record, err := carrierRecordOf(ctx, tx, id)
+		if err != nil {
+			return false, err
+		}
+		withCarrierRecord(events, record, receivedAt)
 	}
 	if backfilled {
 		events = []zoom.ContractEvent{{Type: "call.completed", Data: full}}
@@ -327,10 +351,31 @@ func (s *Server) processNextInbox(ctx context.Context, settings map[string]strin
 	if _, err := tx.ExecContext(ctx, `UPDATE webhook_inbox SET status=$2,status_detail=$3,processed_at=$4,delivered_count=$5,retry_count=retry_count+$7,next_attempt_at=$6 WHERE id=$1`, id, status, detail, processed, delivered, s.now().Add(retry), retries); err != nil {
 		return false, err
 	}
+	if status == "processed" {
+		// The carrier record has gone out in the event: it isn't kept.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM carrier_records WHERE inbox_id=$1`, id); err != nil {
+			return false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// withCarrierRecord adds the row's carrier record (or null) to each texting event,
+// and the webhook's receive time where Zoom gave no time of its own: received_at
+// on message.received and status_at on message.status, in RFC 3339 UTC.
+func withCarrierRecord(events []zoom.ContractEvent, record json.RawMessage, receivedAt time.Time) {
+	hookTime := receivedAt.UTC().Format(time.RFC3339Nano)
+	for _, ev := range events {
+		ev.Data["carrier_record"] = record
+		for _, key := range []string{"received_at", "status_at"} {
+			if at, ok := ev.Data[key]; ok && at == "" {
+				ev.Data[key] = hookTime
+			}
+		}
+	}
 }
 
 // CheckNextTranscript polls one pending voicemail and re-emits its provider ids

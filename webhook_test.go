@@ -89,6 +89,7 @@ func TestContractCallsCheckSenderAndHeaders(t *testing.T) {
 		{"/contracts/sms/numbers", "sms.provider.v1", "numbers", "texting"},
 		{"/contracts/sms/send", "sms.provider.v1", "send", "texting"},
 		{"/contracts/sms/media", "sms.provider.v1", "media", "texting"},
+		{"/contracts/sms/media_filed", "sms.provider.v1", "media_filed", "texting"},
 	} {
 		body := []byte(`{"request_id":"` + uuid.NewString() + `","input":{}}`)
 		for _, bad := range []struct {

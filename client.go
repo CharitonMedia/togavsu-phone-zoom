@@ -202,6 +202,8 @@ func (s *Server) zoomJSON(ctx context.Context, method, apiPath string, body any,
 type zoomAPIError struct {
 	Status int
 	Body   []byte
+	// Record is Zoom's answer as a carrier record, kept only for a text send.
+	Record *carrierRecord
 }
 
 func (e *zoomAPIError) Error() string {
