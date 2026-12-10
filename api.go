@@ -81,32 +81,93 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request, v viewer) 
 	s.done(w, r, http.StatusOK, map[string]any{"saved": true})
 }
 
-func (s *Server) openapi(w http.ResponseWriter, _ *http.Request) {
+// settingsSchema is the request body of POST /api/settings. Every field is
+// optional; a blank or "[redacted]" secret keeps the saved one.
+var settingsSchema = map[string]any{
+	"type":        "object",
+	"description": "Send only the settings to change. Whole numbers may be sent as strings.",
+	"properties": map[string]any{
+		"zoom_account_id":          map[string]any{"type": "string", "description": "Zoom Server-to-Server OAuth account id"},
+		"zoom_client_id":           map[string]any{"type": "string", "description": "Zoom Server-to-Server OAuth client id"},
+		"zoom_client_secret":       map[string]any{"type": "string", "description": "Zoom client secret. Blank keeps the saved one."},
+		"zoom_webhook_secret":      map[string]any{"type": "string", "description": "Zoom webhook secret token. Blank keeps the saved one."},
+		"inbox_retry_seconds":      map[string]any{"type": "string", "description": "Inbox retry interval in seconds, a positive whole number"},
+		"transcript_retry_seconds": map[string]any{"type": "string", "description": "Voicemail transcript retry interval in seconds, a positive whole number"},
+		"sms_process_seconds":      map[string]any{"type": "string", "description": "Text processing interval in seconds, a positive whole number"},
+		"sms_inbox_days":           map[string]any{"type": "string", "description": "Days to keep texts in the Zoom inbox, a positive whole number"},
+	},
+}
+
+// apiDoc builds openapi.json from routes(): every JSON call, never a page.
+func (s *Server) apiDoc() map[string]any {
 	paths := map[string]any{}
 	for _, rt := range s.routes() {
-		if rt.Path == "/api/openapi.json" || rt.Path == "/api/{$}" {
+		if rt.Page || rt.Path == "/api/openapi.json" || rt.Path == "/api/{$}" {
 			continue
 		}
 		item, _ := paths[rt.Path].(map[string]any)
 		if item == nil {
 			item = map[string]any{}
 		}
-		item[httpMethodKey(rt.Method)] = map[string]any{
-			"summary": rt.Summary,
+		op := map[string]any{
+			"operationId": rt.OperationID,
+			"summary":     rt.Summary,
 			"responses": map[string]any{
-				"200": map[string]any{"description": "OK"},
+				"200": map[string]any{
+					"description": "OK",
+					"content":     map[string]any{"application/json": map[string]any{"schema": map[string]any{"type": "object"}}},
+				},
+				"default": map[string]any{"$ref": "#/components/responses/Error"},
 			},
 		}
+		if rt.Admin {
+			op["description"] = "Administrators only. Anyone else gets not_found."
+		}
+		if rt.Body != nil {
+			op["requestBody"] = map[string]any{
+				"required": true,
+				"content":  map[string]any{"application/json": map[string]any{"schema": rt.Body}},
+			}
+		}
+		item[httpMethodKey(rt.Method)] = op
 		paths[rt.Path] = item
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"openapi": "3.0.3",
 		"info": map[string]any{
-			"title":   "Zoom (phone-zoom)",
-			"version": Version,
+			"title":       "Zoom (phone-zoom)",
+			"version":     Version,
+			"description": "Agent API of the phone-zoom Togavsu module, served by the core under /m/phone-zoom/api/. Every call carries the viewer's X-Togavsu-Context-Token, and the module acts only as that viewer can.",
 		},
-		"paths": paths,
-	})
+		"servers":  []any{map[string]any{"url": Prefix}},
+		"security": []any{map[string]any{"contextToken": []any{}}},
+		"paths":    paths,
+		"components": map[string]any{
+			"securitySchemes": map[string]any{
+				"contextToken": map[string]any{"type": "apiKey", "in": "header", "name": contextHeader},
+			},
+			"responses": map[string]any{
+				"Error": map[string]any{
+					"description": "Refused",
+					"content":     map[string]any{"application/json": map[string]any{"schema": map[string]any{"$ref": "#/components/schemas/Error"}}},
+				},
+			},
+			"schemas": map[string]any{
+				"Error": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"code":    map[string]any{"type": "string"},
+						"message": map[string]any{"type": "string"},
+					},
+					"required": []any{"code", "message"},
+				},
+			},
+		},
+	}
+}
+
+func (s *Server) openapi(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.apiDoc())
 }
 
 func httpMethodKey(m string) string {
