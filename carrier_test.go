@@ -102,6 +102,14 @@ func TestCarrierRecordSizeLimit(t *testing.T) {
 	}
 }
 
+// testShareLink is a CORE-44 file share link in its real shape: the firm's host,
+// /share/f/ and a base64url token of 32 bytes in the path, with no query string
+// (core internal/core/file_share.go).
+func testShareLink() string {
+	token := sha256.Sum256([]byte(uuid.NewString()))
+	return "https://firm.example/share/f/" + base64.RawURLEncoding.EncodeToString(token[:])
+}
+
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
@@ -118,7 +126,12 @@ func TestCarrierRecordRemovesMediaAddresses(t *testing.T) {
 	srv := New(Config{Log: log.New(&logs, "", 0)})
 	download := "https://zoom.us/v2/download/sms/" + uuid.NewString() + "?access_token=" + uuid.NewString()
 	fileURL := "https://file.zoom.us/file/" + uuid.NewString()
-	share := "https://firm.example/files/share/" + uuid.NewString() + "?token=" + uuid.NewString()
+	share := testShareLink()
+	echoed := testShareLink()
+	// A share link echoed in the message text, with no query string, in a webhook
+	// the module redacts with no share-link list.
+	echoText := "Is this the notice? " + echoed
+	echo := []byte(`{"event":"phone.sms_received","event_ts":1765292645000,"payload":{"account_id":"acct","object":{"message_id":"m-3","message":"` + echoText + `","attachments":[]}}}`)
 	hook := []byte(`{"event":"phone.sms_received","event_ts":1765292645000,"payload":{"account_id":"acct","object":{"message_id":"m-1","message":"",` +
 		`"attachments":[{"id":"att-1","name":"photo.jpg","size":14,"type":"JPG","download_url":"` + download + `"},{"id":"att-2","type":"PNG","file_url":"` + fileURL + `"}]}}}`)
 	answer := []byte(`{"message_id":"m-2","session_id":"s-2","attachments":[{"url":"` + share + `"}]}`)
@@ -131,11 +144,14 @@ func TestCarrierRecordRemovesMediaAddresses(t *testing.T) {
 		addrs    []string
 		paths    []string
 		verified bool
+		values   []string // the original value of each [removed], when it isn't the address alone
 	}{
 		{"phone.sms_received", srv.webhookRecord("phone.sms_received", time.Now(), h, hook, true), hook, []string{download, fileURL},
-			[]string{"payload.object.attachments[0].download_url", "payload.object.attachments[1].file_url"}, true},
+			[]string{"payload.object.attachments[0].download_url", "payload.object.attachments[1].file_url"}, true, nil},
+		{"phone.sms_received, share link in the text", srv.webhookRecord("phone.sms_received", time.Now(), h, echo, true), echo, []string{echoed},
+			[]string{"payload.object.message"}, true, []string{echoText}},
 		{"send answer", srv.newCarrierRecord(sourceAPIResponse, "send answer", time.Now(), h, apiResponseRecordHeaders, answer, false, []string{share}), answer, []string{share},
-			[]string{"attachments[0].url"}, false},
+			[]string{"attachments[0].url"}, false, nil},
 	} {
 		if c.rec == nil {
 			t.Fatalf("%s: no record", c.name)
@@ -160,14 +176,18 @@ func TestCarrierRecordRemovesMediaAddresses(t *testing.T) {
 		}
 		// Every other byte is as received: putting the addresses back gives the original.
 		restored := string(body)
-		for _, a := range c.addrs {
-			restored = strings.Replace(restored, `"[removed]"`, `"`+a+`"`, 1)
+		values := c.values
+		if values == nil {
+			values = c.addrs
+		}
+		for _, v := range values {
+			restored = strings.Replace(restored, `"[removed]"`, `"`+v+`"`, 1)
 		}
 		if restored != string(c.raw) {
 			t.Fatalf("%s: other bytes changed:\n%s\n%s", c.name, restored, c.raw)
 		}
 	}
-	for _, a := range []string{download, fileURL, share} {
+	for _, a := range []string{download, fileURL, share, echoed} {
 		if strings.Contains(logs.String(), a) {
 			t.Fatalf("log: %s", logs.String())
 		}
