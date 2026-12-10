@@ -181,10 +181,25 @@ func (s *Server) purgeSMSInbox(ctx context.Context, settings map[string]string) 
 		return zero, err
 	}
 	rows.Close()
+	now := s.now()
 	for _, ref := range refs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM artifact_locations WHERE ref=$1`, ref); err != nil {
+		res, err := tx.ExecContext(ctx, `DELETE FROM artifact_locations WHERE ref=$1`, ref)
+		if err != nil {
 			return zero, err
 		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return zero, err
+		}
+		// Texting never confirmed this one: media answers expired for it from now on.
+		if n > int64(zero) {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO sms_media_gone(ref,gone_at) VALUES($1,$2) ON CONFLICT(ref) DO NOTHING`, ref, now); err != nil {
+				return zero, err
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_media_gone WHERE gone_at<$1`, now.Add(-time.Duration(days)*hoursPerDay)); err != nil {
+		return zero, err
 	}
 	return purged, tx.Commit()
 }

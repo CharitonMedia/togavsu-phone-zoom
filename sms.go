@@ -500,16 +500,23 @@ func (s *Server) hadSendOutage(ctx context.Context, env contractEnvelope) (bool,
 	return n > zero, err
 }
 
+// contractSMSMedia answers with an inbound attachment, fetched from Zoom with the
+// app's token. The module keeps the attachment's address until texting confirms with
+// media_filed that it saved the bytes, or until sms_inbox_days runs out, so every media
+// call until then, a replay of the same request_id included, answers with the file.
+// After that media answers expired. The answer is checked against the core's contract
+// limit as the core will see it: the whole encoded answer, base64 and JSON envelope
+// included, not the raw file size.
 func (s *Server) contractSMSMedia(w http.ResponseWriter, r *http.Request) {
 	env, _, ok := s.readContract(w, r)
 	if !ok {
 		return
 	}
-	writeJSON(w, httpOK, s.withIdempotency(r.Context(), "sms/media", env, func() (any, error) {
+	out := s.withIdempotency(r.Context(), "sms/media", env, func() (any, error) {
 		var in struct {
 			MediaRef string `json:"media_ref"`
 		}
-		if err := json.Unmarshal(env.Input, &in); err != nil || !strings.HasPrefix(in.MediaRef, zoom.SMSAttachmentRefPrefix) || strings.TrimPrefix(in.MediaRef, zoom.SMSAttachmentRefPrefix) == "" {
+		if err := json.Unmarshal(env.Input, &in); err != nil || !smsMediaRef(in.MediaRef) {
 			return nil, errInput("media_ref must be a reference from a message.received event")
 		}
 		ct, body, err := s.smsMedia(r.Context(), in.MediaRef)
@@ -517,7 +524,98 @@ func (s *Server) contractSMSMedia(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		return map[string]any{"content_type": ct, "bytes_base64": base64.StdEncoding.EncodeToString(body)}, nil
-	}))
+	})
+	if ok, _ := out["ok"].(bool); ok {
+		over, err := s.overContractLimit(r.Context(), out)
+		switch {
+		case err != nil:
+			out = s.contractResult(nil, err)
+		case over:
+			out = contractErr("too_large", "The attachment is larger than the core's contract size limit.")
+		}
+	}
+	writeJSON(w, httpOK, out)
+}
+
+func smsMediaRef(ref string) bool {
+	return strings.HasPrefix(ref, zoom.SMSAttachmentRefPrefix) && strings.TrimPrefix(ref, zoom.SMSAttachmentRefPrefix) != ""
+}
+
+// encodedSize is the number of bytes writeJSON sends for v.
+func encodedSize(v any) (int64, error) {
+	var b bytes.Buffer
+	if err := json.NewEncoder(&b).Encode(v); err != nil {
+		return int64(zero), err
+	}
+	return int64(b.Len()), nil
+}
+
+// overContractLimit reports whether an answer, encoded as writeJSON sends it, is
+// bigger than the core's modules.contract_call_max_bytes setting, so the core would
+// refuse it.
+func (s *Server) overContractLimit(ctx context.Context, answer any) (bool, error) {
+	if s.c.ContractCallMaxBytes == nil {
+		return false, fmt.Errorf("core contract byte limit reader is unavailable")
+	}
+	n, err := s.c.ContractCallMaxBytes(ctx)
+	if err != nil {
+		return false, err
+	}
+	size, err := encodedSize(answer)
+	if err != nil {
+		return false, err
+	}
+	return size > n, nil
+}
+
+// contractSMSMediaFiled is texting's word that it has saved one attachment's bytes,
+// filed on a matter or held in its own staging. The module lets go of the attachment's
+// Zoom address at once, and media answers expired for that ref from then on. It is
+// idempotent: an unknown ref, one already confirmed and one already let go of by the
+// sms_inbox_days purge all answer ok. Only text attachment refs are ever touched.
+func (s *Server) contractSMSMediaFiled(w http.ResponseWriter, r *http.Request) {
+	env, _, ok := s.readContract(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		MediaRef string `json:"media_ref"`
+	}
+	if err := json.Unmarshal(env.Input, &in); err != nil || strings.TrimSpace(in.MediaRef) == "" {
+		writeJSON(w, httpOK, contractErr("invalid_input", "media_ref is required"))
+		return
+	}
+	if !smsMediaRef(in.MediaRef) {
+		// Not a text attachment this module ever gave out: nothing to let go of.
+		writeJSON(w, httpOK, contractOK(map[string]any{}))
+		return
+	}
+	writeJSON(w, httpOK, s.contractResult(map[string]any{}, s.smsMediaFiled(r.Context(), in.MediaRef)))
+}
+
+func (s *Server) smsMediaFiled(ctx context.Context, ref string) error {
+	if s.c.DB == nil {
+		return fmt.Errorf("module database is unavailable")
+	}
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM artifact_locations WHERE ref=$1`, ref)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > int64(zero) {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sms_media_gone(ref,gone_at) VALUES($1,$2) ON CONFLICT(ref) DO NOTHING`, ref, s.now()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // smsMedia fetches an inbound attachment by its id with the app's token.
@@ -529,6 +627,13 @@ func (s *Server) smsMedia(ctx context.Context, ref string) (string, []byte, erro
 	err := s.c.DB.QueryRowContext(ctx, `SELECT download_url FROM artifact_locations WHERE ref=$1`, ref).Scan(&location)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			var gone int
+			if err := s.c.DB.QueryRowContext(ctx, `SELECT count(*) FROM sms_media_gone WHERE ref=$1`, ref).Scan(&gone); err != nil {
+				return "", nil, err
+			}
+			if gone > zero {
+				return "", nil, &operationError{Code: "expired", Message: "Zoom texting no longer holds this attachment."}
+			}
 			return "", nil, &operationError{Code: "not_found", Message: "Zoom sent no attachment with this reference."}
 		}
 		return "", nil, err
