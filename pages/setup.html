@@ -86,7 +86,7 @@
 <label>Text processing interval in seconds <input type="number" min="1" step="1" name="sms_process_seconds" value="{{index .Data.Settings "sms_process_seconds"}}"></label>
 <p class="note">How often new texts and text statuses go to the texting module. The default is 15.</p>
 <label>Days to keep texts in the Zoom inbox <input type="number" min="1" step="1" name="sms_inbox_days" value="{{index .Data.Settings "sms_inbox_days"}}"></label>
-<p class="note">Texts and their phone numbers are deleted from this module's inbox after this many days. The texting module keeps its own copy. The default is 30.</p>
+<p class="note">Texts and their phone numbers are deleted from this module's inbox after this many days. The texting module keeps copies of texts it received. The default is 30.</p>
 <button type="submit">Save settings</button>
 </form>
 </section>
