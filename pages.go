@@ -30,9 +30,13 @@ type route struct {
 	Admin       bool
 	Page        bool
 	// Body is the JSON schema of the request body, if the call takes one.
-	Body    map[string]any
-	h       func(http.ResponseWriter, *http.Request, viewer)
-	handler http.HandlerFunc
+	Body map[string]any
+	// BodyOptional marks a call that also runs with no body.
+	BodyOptional bool
+	// Idempotent lists the Idempotency-Key header, which the call passes to the core.
+	Idempotent bool
+	h          func(http.ResponseWriter, *http.Request, viewer)
+	handler    http.HandlerFunc
 }
 
 func (s *Server) routes() []route {

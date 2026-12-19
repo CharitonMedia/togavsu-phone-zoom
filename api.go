@@ -124,12 +124,17 @@ func (s *Server) apiDoc() map[string]any {
 		if rt.Admin {
 			op["description"] = "Administrators only. Anyone else gets not_found."
 		}
-		if params := pathParams(rt.Path); len(params) > 0 {
+		params := pathParams(rt.Path)
+		if rt.Idempotent {
+			params = append(params, map[string]any{"name": idempotencyHeader, "in": "header", "required": false,
+				"description": "A key of your choosing; a retry with the same key is applied once.", "schema": map[string]any{"type": "string"}})
+		}
+		if len(params) > 0 {
 			op["parameters"] = params
 		}
 		if rt.Body != nil {
 			op["requestBody"] = map[string]any{
-				"required": true,
+				"required": !rt.BodyOptional,
 				"content":  map[string]any{"application/json": map[string]any{"schema": rt.Body}},
 			}
 		}

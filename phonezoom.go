@@ -7,7 +7,6 @@ import (
 	"context"
 	"database/sql"
 	"embed"
-	"github.com/CharitonMedia/togavsu/pkg/modulekit"
 	"io"
 	"io/fs"
 	"log"
@@ -132,7 +131,7 @@ func (s *Server) Handler() http.Handler {
 		m.HandleFunc(rt.Method+" "+rt.Path, rt.handler)
 	}
 	// The setup bar and Customize forms; the core changes only the viewer's layout.
-	m.Handle("/layout/", modulekit.LayoutFormHandler(s.layoutClient()))
+	m.Handle("/layout/", s.layoutForms())
 	m.HandleFunc("POST /hooks/zoom", s.zoomHook)
 	m.HandleFunc("POST /events", s.events)
 	m.HandleFunc("POST /contracts/phone/artifact", s.contractPhoneArtifact)

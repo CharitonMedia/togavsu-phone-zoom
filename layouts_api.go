@@ -18,6 +18,9 @@ import (
 // module only checks that the page is one it declares and that the viewer can open
 // that screen.
 
+// idempotencyHeader is the caller's retry key, passed to the core on layout writes.
+const idempotencyHeader = "Idempotency-Key"
+
 // layoutScreenAdmin marks the declared pages whose screen only admins can open.
 var layoutScreenAdmin = map[string]bool{"setup": true}
 
@@ -48,6 +51,14 @@ func layoutStatus(e *layoutError) (int, map[string]any) {
 		return http.StatusNotFound, map[string]any{"code": "not_found", "message": "not found"}
 	case "layout_limit":
 		return http.StatusConflict, map[string]any{"code": "layout_limit", "message": msg}
+	case "conflict":
+		// A setup of that name already exists (save or rename).
+		return http.StatusConflict, map[string]any{"code": "conflict", "message": msg}
+	case "idempotency_conflict":
+		// The Idempotency-Key was used before with a different call.
+		return http.StatusConflict, map[string]any{"code": "idempotency_conflict", "message": msg}
+	case "scope_denied":
+		return http.StatusForbidden, map[string]any{"code": "scope_denied", "message": msg}
 	case "unauthenticated":
 		return http.StatusUnauthorized, map[string]any{"code": "unauthenticated", "message": errNoViewer.Error()}
 	}
@@ -84,6 +95,11 @@ func (s *Server) layoutRoutes() []route {
 	}
 	for i := range rs {
 		rs[i].handler = s.layoutGuard(rs[i].h)
+		// The only layout page is the setup tab, which only admins open.
+		rs[i].Admin = true
+		rs[i].Idempotent = rs[i].Method != http.MethodGet
+		_, needed := rs[i].Body["required"]
+		rs[i].BodyOptional = !needed
 	}
 	return rs
 }
@@ -106,6 +122,41 @@ func (s *Server) layoutGuard(h func(http.ResponseWriter, *http.Request, viewer))
 	}
 }
 
+// layoutForms is the kit's handler for the setup bar and Customize forms, behind the
+// same checks as the screen and the layout agent endpoints: the form's page must be one
+// this module declares, the form's context token must name someone who can open that
+// screen (an admin for the setup tab), and a context token sent beside the form, in
+// the address or the header, must be that same token.
+func (s *Server) layoutForms() http.Handler {
+	forms := modulekit.LayoutFormHandler(s.layoutClient())
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			forms.ServeHTTP(w, r)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			s.fail(w, r, unprocessable("the form could not be read", nil))
+			return
+		}
+		tok := r.PostFormValue(modulekit.ContextParam)
+		for _, other := range []string{r.URL.Query().Get(modulekit.ContextParam), r.Header.Get(contextHeader)} {
+			if other != "" && other != tok {
+				s.fail(w, r, &inputError{Status: http.StatusForbidden, Code: "forbidden", Msg: "This form belongs to another sign-in. Reload the page and try again."})
+				return
+			}
+		}
+		declared, err := declaredPages()
+		page := r.PostFormValue("page")
+		if _, ok := declared[page]; err != nil || !ok {
+			s.fail(w, r, notFound())
+			return
+		}
+		s.guard(layoutScreenAdmin[page], func(w http.ResponseWriter, r *http.Request, _ viewer) {
+			forms.ServeHTTP(w, r)
+		})(w, r)
+	})
+}
+
 // layoutCall sends one layout call to the core as the viewer and answers the core's
 // JSON as is.
 func (s *Server) layoutCall(w http.ResponseWriter, r *http.Request, v viewer, method, sub string, body any) {
@@ -126,6 +177,11 @@ func (s *Server) layoutCall(w http.ResponseWriter, r *http.Request, v viewer, me
 	}
 	req.Header.Set("Authorization", "Bearer "+s.c.Token)
 	req.Header.Set(contextHeader, v.Token)
+	// A retried write with the same key is answered once by the core, so a repeated
+	// relative move never applies twice.
+	if key := r.Header.Get(idempotencyHeader); key != "" && method != http.MethodGet {
+		req.Header.Set(idempotencyHeader, key)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
