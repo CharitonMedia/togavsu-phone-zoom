@@ -31,6 +31,10 @@ permissions:
     reason: Save this module’s Zoom credentials and intervals with an admin viewer.
   - scope: events:read
     reason: Hear core lifecycle events the module may need to react to.
+  - scope: layouts:read
+    reason: Show each person's arrangement of the Zoom setup tab.
+  - scope: layouts:write
+    reason: Save each person's changes to how the Zoom setup tab is arranged.
 inbound_webhooks:
   - id: zoom
     path: /hooks/zoom
@@ -127,6 +131,17 @@ help:
       covers: [/modules/phone-zoom/tabs/setup]
       body: |
         Every setup action has a JSON endpoint under `/m/phone-zoom/api/`. See `/m/phone-zoom/api/openapi.json`.
+
+        Screen layouts have JSON endpoints too. They act for the person the context token names and change only that person's layout:
+
+        - GET `/m/phone-zoom/api/layouts/setup` reads the arrangement of the Zoom setup tab: panels in order, saved setups, and Reset choices.
+        - POST `/m/phone-zoom/api/layouts/setup/panels/{panel}/{op}` hides, shows, or moves a panel. `op` is hide, show, up, down, side, or main. The body may name `past`, the shown panel to move past.
+        - POST `/m/phone-zoom/api/layouts/setup/setups` with `name` and `default` saves the current arrangement as a setup.
+        - POST `/m/phone-zoom/api/layouts/setup/setups/{setup_id}/apply`, `/default`, `/rename` (with `name`), or `/overwrite` opens, makes default, renames, or overwrites a saved setup. DELETE `/m/phone-zoom/api/layouts/setup/setups/{setup_id}` deletes one.
+        - POST `/m/phone-zoom/api/layouts/setup/reset` opens a saved setup by `setup_id`, or with none your default, else the standard layout.
+        - POST `/m/phone-zoom/api/layouts/setup/role-layout` with `role` saves the current arrangement as the starting layout for a role. Only admins can do this.
+
+        Panel ids on the setup tab are scopes, webhook, texting, and credentials. A screen this module doesn't have answers not_found.
     - id: texting
       title: Zoom texting
       keywords: [zoom, sms, text, texting, mms, 10dlc]
