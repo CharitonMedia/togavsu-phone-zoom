@@ -3,6 +3,7 @@ package phonezoom
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/CharitonMedia/togavsu-phone-zoom/internal/zoom"
 )
@@ -123,6 +124,9 @@ func (s *Server) apiDoc() map[string]any {
 		if rt.Admin {
 			op["description"] = "Administrators only. Anyone else gets not_found."
 		}
+		if params := pathParams(rt.Path); len(params) > 0 {
+			op["parameters"] = params
+		}
 		if rt.Body != nil {
 			op["requestBody"] = map[string]any{
 				"required": true,
@@ -164,6 +168,17 @@ func (s *Server) apiDoc() map[string]any {
 			},
 		},
 	}
+}
+
+// pathParams lists a path's {name} segments as OpenAPI path parameters.
+func pathParams(p string) []any {
+	var out []any
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") && seg != "{$}" {
+			out = append(out, map[string]any{"name": strings.Trim(seg, "{}"), "in": "path", "required": true, "schema": map[string]any{"type": "string"}})
+		}
+	}
+	return out
 }
 
 func (s *Server) openapi(w http.ResponseWriter, _ *http.Request) {

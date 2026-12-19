@@ -46,6 +46,7 @@ func (s *Server) routes() []route {
 	for i := range rs {
 		rs[i].handler = s.guard(rs[i].Admin, rs[i].h)
 	}
+	rs = append(rs, s.layoutRoutes()...)
 	rs = append(rs,
 		route{Method: "GET", Path: "/api/openapi.json", Summary: "This document", handler: s.openapi},
 		route{Method: "GET", Path: "/api/{$}", Summary: "API index", handler: s.openapi},

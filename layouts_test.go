@@ -26,10 +26,10 @@ func TestSetupFallsBackToDeclaredOrder(t *testing.T) {
 	}
 	dead := httptest.NewServer(http.NotFoundHandler())
 	dead.Close()
-	s := New(Config{Core: dead.URL, Token: "synthetic-token", Log: log.New(io.Discard, "", 0)})
+	s := New(Config{Core: dead.URL, Token: fakeToken(t), Log: log.New(io.Discard, "", 0)})
 	r := httptest.NewRequest("GET", "/setup?edit=1", nil)
 	d := pageData{Title: "Zoom setup", Data: map[string]any{"Settings": map[string]string{}}}
-	l := s.arrange(r, viewer{Token: "synthetic-context"}, "setup", d)
+	l := s.arrange(r, viewer{Token: fakeToken(t)}, "setup", d)
 	var ids []string
 	for _, p := range l.Main {
 		ids = append(ids, p.ID)

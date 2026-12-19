@@ -184,6 +184,10 @@ func statusOf(err error) (int, map[string]any) {
 		}
 		return ie.Status, body
 	}
+	var le *layoutError
+	if errors.As(err, &le) {
+		return layoutStatus(le)
+	}
 	var ce *coreError
 	if errors.As(err, &ce) {
 		switch ce.Status {
