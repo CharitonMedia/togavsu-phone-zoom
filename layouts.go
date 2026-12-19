@@ -2,11 +2,13 @@ package phonezoom
 
 import (
 	"bytes"
+	"context"
 	"html/template"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/CharitonMedia/togavsu/pkg/modulekit"
 )
@@ -57,26 +59,36 @@ var declaredPages = sync.OnceValues(func() (map[string]modulekit.LayoutPage, err
 	return out, nil
 })
 
+// layoutWait bounds the layout read when a screen is drawn. The core answers it in
+// milliseconds; if the core takes the call and never answers, the screen still draws
+// its panels in the declared order, without the setup bar, once this wait runs out.
+// Only the layout read has this bound; the screen's data reads keep the request's
+// context.
+var layoutWait = time.Duration(three) * second
+
 // arrange draws page's panels, in the viewer's order, from the templates
 // "<page>.<panel>" with data; an empty body is left out. When the core's layout call
-// fails the panels come in the declared order with no setup bar. drop lists query
-// parameters the layout forms must not carry back (a one-time notice).
+// fails or stalls the panels come in the declared order with no setup bar. drop lists
+// query parameters the layout forms must not carry back (a one-time notice).
 func (s *Server) arrange(r *http.Request, v viewer, page string, data pageData, drop ...string) *screenLayout {
-	// The frame may send its context token as a header; the layout view reads it from
-	// the address, and the forms carry it back there.
-	if r.URL.Query().Get(modulekit.ContextParam) == "" && v.Token != "" {
-		r = r.Clone(r.Context())
-		q := r.URL.Query()
+	// The layout read uses the token the guard verified, whichever way the frame sent
+	// it (address or header); the view reads it from the address, and the forms carry
+	// it back there.
+	lr := r.Clone(r.Context())
+	q := lr.URL.Query()
+	q.Del(modulekit.ContextParam)
+	if v.Token != "" {
 		q.Set(modulekit.ContextParam, v.Token)
-		r.URL.RawQuery = q.Encode()
 	}
+	lr.URL.RawQuery = q.Encode()
+	ctx, cancel := context.WithTimeout(r.Context(), layoutWait)
+	defer cancel()
 	out := &screenLayout{}
 	var main, side []modulekit.LayoutPanel
-	view, err := modulekit.LayoutViewFor(r, s.layoutClient(), page, layoutAction)
+	view, err := modulekit.LayoutViewFor(lr.WithContext(ctx), s.layoutClient(), page, layoutAction)
 	ok := err == nil
 	if ok {
 		view.Back = withoutParams(view.Back, drop...)
-		out.Bar, out.Hidden = view.Bar(), view.HiddenPanels("")
 		main, side = view.Column("", false), view.Column("", true)
 	} else {
 		s.c.Log.Printf("phone-zoom: layout %s: %v", page, err)
@@ -110,16 +122,44 @@ func (s *Server) arrange(r *http.Request, v viewer, page string, data pageData, 
 			if strings.TrimSpace(buf.String()) == "" {
 				continue
 			}
-			sp := screenPanel{ID: p.ID, Title: p.Title, Body: template.HTML(buf.String())}
-			if ok {
-				sp.Buttons = view.Buttons(p.ID)
-			}
-			drawn = append(drawn, sp)
+			drawn = append(drawn, screenPanel{ID: p.ID, Title: p.Title, Body: template.HTML(buf.String())})
 		}
 		return drawn
 	}
 	out.Main, out.Side = draw(main), draw(side)
+	if ok {
+		// The Customize buttons move a panel past the panel the viewer sees next to it,
+		// so they come from the panels drawn here, not from every panel the core lists.
+		view = drawnOnly(view, out.Main, out.Side)
+		out.Bar, out.Hidden = view.Bar(), view.HiddenPanels("")
+		for i := range out.Main {
+			out.Main[i].Buttons = view.Buttons(out.Main[i].ID)
+		}
+		for i := range out.Side {
+			out.Side[i].Buttons = view.Buttons(out.Side[i].ID)
+		}
+	}
 	return out
+}
+
+// drawnOnly keeps in view's arrangement the hidden panels (for the Customize list of
+// hidden panels) and the shown panels that were drawn, in the viewer's order. A shown
+// panel with no body on this screen is left out, so no button moves a panel past it.
+func drawnOnly(view modulekit.LayoutView, cols ...[]screenPanel) modulekit.LayoutView {
+	drawn := map[string]bool{}
+	for _, col := range cols {
+		for _, p := range col {
+			drawn[p.ID] = true
+		}
+	}
+	var keep []modulekit.LayoutPanel
+	for _, p := range view.Arrangement.Panels {
+		if p.Hidden || drawn[p.ID] {
+			keep = append(keep, p)
+		}
+	}
+	view.Arrangement.Panels = keep
+	return view
 }
 
 func withoutParams(addr string, names ...string) string {

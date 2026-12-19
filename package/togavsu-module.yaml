@@ -141,7 +141,9 @@ help:
         - POST `/m/phone-zoom/api/layouts/setup/reset` opens a saved setup by `setup_id`, or with none your default, else the standard layout.
         - POST `/m/phone-zoom/api/layouts/setup/role-layout` with `role` saves the current arrangement as the starting layout for a role. Only admins can do this.
 
-        Panel ids on the setup tab are scopes, webhook, texting, and credentials. A screen this module doesn't have answers not_found.
+        Panel ids on the setup tab are scopes, webhook, texting, and credentials. A screen this module doesn't have answers not_found. A setup name that is already taken answers 409 conflict.
+
+        Send an `Idempotency-Key` header on a change to make a retry safe: the core applies a change with the same key once.
     - id: texting
       title: Zoom texting
       keywords: [zoom, sms, text, texting, mms, 10dlc]

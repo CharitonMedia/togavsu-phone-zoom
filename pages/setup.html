@@ -20,7 +20,7 @@
 {{end}}
 
 {{define "setup"}}<!doctype html>
-<html lang="en">
+<html lang="en" data-mode="device">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -38,13 +38,13 @@
 </html>
 {{end}}
 
-{{define "setup.scopes"}}<p class="note">Grant exactly these scopes on the Zoom app, plus the webhook event scopes below. Nothing more.</p>
+{{define "setup.scopes"}}<p class="note">Grant exactly these scopes on the Zoom app, plus the event scopes listed under Inbound webhook. Nothing more.</p>
 <ul>
 {{range .Data.Scopes}}<li><code>{{.}}</code></li>{{end}}
 </ul>
 {{end}}
 
-{{define "setup.webhook"}}<p class="note">In the Zoom app, set the event notification endpoint URL to your Togavsu web address followed by <code>{{.Data.WebhookPath}}</code>, and paste the app's secret token in the form below. Subscribe to these events:</p>
+{{define "setup.webhook"}}<p class="note">In the Zoom app, set the event notification endpoint URL to your Togavsu web address followed by <code>{{.Data.WebhookPath}}</code>, and paste the app's secret token under Credentials. Subscribe to these events:</p>
 <ul>
 {{range .Data.WebhookEvents}}<li><code>{{.}}</code></li>{{end}}
 </ul>
@@ -54,7 +54,7 @@
 </ul>
 {{end}}
 
-{{define "setup.texting"}}<p class="note">Texting uses the same Zoom app. Add these SMS scopes beside the call scopes above:</p>
+{{define "setup.texting"}}<p class="note">Texting uses the same Zoom app. Add these SMS scopes beside the ones under Server-to-Server OAuth scopes:</p>
 <ul>
 {{range .Data.SMSScopes}}<li><code>{{.}}</code></li>{{end}}
 </ul>
