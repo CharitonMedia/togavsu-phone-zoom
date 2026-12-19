@@ -17,6 +17,8 @@ type pageData struct {
 	Viewer  viewer
 	Data    any
 	Message string
+	// Layout is the screen's panels in the viewer's order.
+	Layout *screenLayout
 }
 
 type route struct {
@@ -28,9 +30,13 @@ type route struct {
 	Admin       bool
 	Page        bool
 	// Body is the JSON schema of the request body, if the call takes one.
-	Body    map[string]any
-	h       func(http.ResponseWriter, *http.Request, viewer)
-	handler http.HandlerFunc
+	Body map[string]any
+	// BodyOptional marks a call that also runs with no body.
+	BodyOptional bool
+	// Idempotent lists the Idempotency-Key header, which the call passes to the core.
+	Idempotent bool
+	h          func(http.ResponseWriter, *http.Request, viewer)
+	handler    http.HandlerFunc
 }
 
 func (s *Server) routes() []route {
@@ -44,6 +50,7 @@ func (s *Server) routes() []route {
 	for i := range rs {
 		rs[i].handler = s.guard(rs[i].Admin, rs[i].h)
 	}
+	rs = append(rs, s.layoutRoutes()...)
 	rs = append(rs,
 		route{Method: "GET", Path: "/api/openapi.json", Summary: "This document", handler: s.openapi},
 		route{Method: "GET", Path: "/api/{$}", Summary: "API index", handler: s.openapi},
@@ -83,10 +90,12 @@ func (s *Server) setupPage(w http.ResponseWriter, r *http.Request, v viewer) {
 		s.fail(w, r, err)
 		return
 	}
-	s.render(w, http.StatusOK, "setup", pageData{
+	d := pageData{
 		Title: "Zoom setup", Context: v.Token, Viewer: v, Data: data, Message: r.URL.Query().Get("message"),
 		CSRF: r.Header.Get(modulekit.FrameSessionCSRFHeader),
-	})
+	}
+	d.Layout = s.arrange(r, v, "setup", d, "message")
+	s.render(w, http.StatusOK, "setup", d)
 }
 
 func (s *Server) setupData(r *http.Request, v viewer) (map[string]any, error) {

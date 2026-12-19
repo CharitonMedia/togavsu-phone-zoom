@@ -283,12 +283,13 @@ func TestSetupSavesSMSInboxDays(t *testing.T) {
 	if !strings.Contains(page.Body, "Days to keep texts in the Zoom inbox") || !strings.Contains(page.Body, "inbox after this many days.") {
 		t.Fatal("setup has no label or help text for sms_inbox_days")
 	}
-	action := regexp.MustCompile(`<form method="post" action="([^"]+)"`).FindStringSubmatch(page.Body)
-	if len(action) != 2 {
-		t.Fatal("setup has no form")
+	// The settings form, not the setup bar's layout forms above it.
+	action := regexp.MustCompile(`(?s)<form method="post" action="([^"]+/api/settings)">(.*?)</form>`).FindStringSubmatch(page.Body)
+	if len(action) != 3 {
+		t.Fatal("setup has no settings form")
 	}
 	form := url.Values{}
-	for _, input := range regexp.MustCompile(`<input([^>]*)>`).FindAllStringSubmatch(page.Body, -1) {
+	for _, input := range regexp.MustCompile(`<input([^>]*)>`).FindAllStringSubmatch(action[2], -1) {
 		name := regexp.MustCompile(`name="([^"]*)"`).FindStringSubmatch(input[1])
 		if len(name) != 2 {
 			continue

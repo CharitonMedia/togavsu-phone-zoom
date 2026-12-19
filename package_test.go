@@ -46,8 +46,15 @@ func TestManifestShape(t *testing.T) {
 			t.Errorf("manifest lacks %q", want)
 		}
 	}
-	if n := strings.Count(m, "  - scope: "); n != 4 {
-		t.Errorf("%d scopes, want 4", n)
+	if n := strings.Count(m, "  - scope: "); n != 6 {
+		t.Errorf("%d scopes, want 6", n)
+	}
+	// Without both layout scopes the core refuses a read and answers a change with
+	// no arrangement.
+	for _, scope := range []string{"layouts:read", "layouts:write"} {
+		if !strings.Contains(m, "  - scope: "+scope+"\n") {
+			t.Errorf("manifest lacks scope %s", scope)
+		}
 	}
 	for _, k := range []string{"zoom_account_id", "zoom_client_id", "zoom_client_secret", "zoom_webhook_secret"} {
 		if !strings.Contains(m, "key: "+k) {

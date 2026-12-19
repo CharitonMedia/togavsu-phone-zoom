@@ -3,6 +3,7 @@ package phonezoom
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/CharitonMedia/togavsu-phone-zoom/internal/zoom"
 )
@@ -123,9 +124,17 @@ func (s *Server) apiDoc() map[string]any {
 		if rt.Admin {
 			op["description"] = "Administrators only. Anyone else gets not_found."
 		}
+		params := pathParams(rt.Path)
+		if rt.Idempotent {
+			params = append(params, map[string]any{"name": idempotencyHeader, "in": "header", "required": false,
+				"description": "A key of your choosing; a retry with the same key is applied once.", "schema": map[string]any{"type": "string"}})
+		}
+		if len(params) > 0 {
+			op["parameters"] = params
+		}
 		if rt.Body != nil {
 			op["requestBody"] = map[string]any{
-				"required": true,
+				"required": !rt.BodyOptional,
 				"content":  map[string]any{"application/json": map[string]any{"schema": rt.Body}},
 			}
 		}
@@ -164,6 +173,17 @@ func (s *Server) apiDoc() map[string]any {
 			},
 		},
 	}
+}
+
+// pathParams lists a path's {name} segments as OpenAPI path parameters.
+func pathParams(p string) []any {
+	var out []any
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") && seg != "{$}" {
+			out = append(out, map[string]any{"name": strings.Trim(seg, "{}"), "in": "path", "required": true, "schema": map[string]any{"type": "string"}})
+		}
+	}
+	return out
 }
 
 func (s *Server) openapi(w http.ResponseWriter, _ *http.Request) {

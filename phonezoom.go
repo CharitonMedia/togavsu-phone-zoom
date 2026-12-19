@@ -22,7 +22,7 @@ import (
 const ID = "phone-zoom"
 
 // Version is the module version from the manifest.
-const Version = "1.2.0"
+const Version = "1.2.1"
 
 // Prefix is where the core serves the module's pages.
 const Prefix = "/m/" + ID
@@ -130,6 +130,8 @@ func (s *Server) Handler() http.Handler {
 	for _, rt := range s.routes() {
 		m.HandleFunc(rt.Method+" "+rt.Path, rt.handler)
 	}
+	// The setup bar and Customize forms; the core changes only the viewer's layout.
+	m.Handle("/layout/", s.layoutForms())
 	m.HandleFunc("POST /hooks/zoom", s.zoomHook)
 	m.HandleFunc("POST /events", s.events)
 	m.HandleFunc("POST /contracts/phone/artifact", s.contractPhoneArtifact)

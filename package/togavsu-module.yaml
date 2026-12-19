@@ -2,7 +2,7 @@
 # and Zoom Phone texting to the texting module (docs/SPEC.md §9, batch 3).
 id: phone-zoom
 name: Zoom
-version: "1.2.0"
+version: "1.2.1"
 author: Chariton Media
 homepage: https://github.com/CharitonMedia/togavsu-phone-zoom
 license: Same as Togavsu
@@ -31,6 +31,10 @@ permissions:
     reason: Save this module’s Zoom credentials and intervals with an admin viewer.
   - scope: events:read
     reason: Hear core lifecycle events the module may need to react to.
+  - scope: layouts:read
+    reason: Show each person's arrangement of the Zoom setup tab.
+  - scope: layouts:write
+    reason: Save each person's changes to how the Zoom setup tab is arranged.
 inbound_webhooks:
   - id: zoom
     path: /hooks/zoom
@@ -86,6 +90,18 @@ sidebar:
     section: communications
     icon: message
     order: 320
+layout_pages:
+  - id: setup
+    title: Zoom setup
+    panels:
+      - id: scopes
+        title: Server-to-Server OAuth scopes
+      - id: webhook
+        title: Inbound webhook
+      - id: texting
+        title: Texting
+      - id: credentials
+        title: Credentials
 help:
   heading: Zoom
   pages:
@@ -95,6 +111,8 @@ help:
       covers: [/modules/phone-zoom/tabs/setup]
       body: |
         Connects Zoom Phone and Zoom Meetings to the phone module through phone.provider.v1 and meetings.provider.v1.
+
+        Each person can arrange the **Zoom setup** tab with **Customize**: move, hide or show panels, and save setups.
 
         **Where it is:** sidebar, Communications, **Zoom**. The setup tab lists the required scopes and inbound webhook guidance. Enter the Server-to-Server OAuth account id, client id and secret, webhook secret token, and retry intervals in the setup form. Only administrators can save these settings; secret fields stay blank and blank submissions preserve existing secrets.
 
@@ -113,6 +131,19 @@ help:
       covers: [/modules/phone-zoom/tabs/setup]
       body: |
         Every setup action has a JSON endpoint under `/m/phone-zoom/api/`. See `/m/phone-zoom/api/openapi.json`.
+
+        Screen layouts have JSON endpoints too. They act for the person the context token names and change only that person's layout:
+
+        - GET `/m/phone-zoom/api/layouts/setup` reads the arrangement of the Zoom setup tab: panels in order, saved setups, and Reset choices.
+        - POST `/m/phone-zoom/api/layouts/setup/panels/{panel}/{op}` hides, shows, or moves a panel. `op` is hide, show, up, down, side, or main. The body may name `past`, the shown panel to move past.
+        - POST `/m/phone-zoom/api/layouts/setup/setups` with `name` and `default` saves the current arrangement as a setup.
+        - POST `/m/phone-zoom/api/layouts/setup/setups/{setup_id}/apply`, `/default`, `/rename` (with `name`), or `/overwrite` opens, makes default, renames, or overwrites a saved setup. DELETE `/m/phone-zoom/api/layouts/setup/setups/{setup_id}` deletes one.
+        - POST `/m/phone-zoom/api/layouts/setup/reset` opens a saved setup by `setup_id`, or with none your default, else the standard layout.
+        - POST `/m/phone-zoom/api/layouts/setup/role-layout` with `role` saves the current arrangement as the starting layout for a role. Only admins can do this.
+
+        Panel ids on the setup tab are scopes, webhook, texting, and credentials. A screen this module doesn't have answers not_found. A setup name that is already taken answers 409 conflict.
+
+        Send an `Idempotency-Key` header on a change to make a retry safe: the core applies a change with the same key once.
     - id: texting
       title: Zoom texting
       keywords: [zoom, sms, text, texting, mms, 10dlc]

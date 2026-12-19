@@ -20,29 +20,31 @@
 {{end}}
 
 {{define "setup"}}<!doctype html>
-<html lang="en">
+<html lang="en" data-mode="device">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}}</title>
+<link rel="stylesheet" href="/ui/static/app.css">
 <link rel="stylesheet" href="{{prefix}}/static/style.css">
 </head>
 <body>
 <main>
 <h1>{{.Title}}</h1>
 {{if .Message}}<p class="note">{{.Message}}</p>{{end}}
+{{template "screen" .}}
+</main>
+</body>
+</html>
+{{end}}
 
-<section>
-<h2>Server-to-Server OAuth scopes</h2>
-<p class="note">Grant exactly these scopes on the Zoom app, plus the webhook event scopes below. Nothing more.</p>
+{{define "setup.scopes"}}<p class="note">Grant exactly these scopes on the Zoom app, plus the event scopes listed under Inbound webhook. Nothing more.</p>
 <ul>
 {{range .Data.Scopes}}<li><code>{{.}}</code></li>{{end}}
 </ul>
-</section>
+{{end}}
 
-<section>
-<h2>Inbound webhook</h2>
-<p class="note">In the Zoom app, set the event notification endpoint URL to your Togavsu web address followed by <code>{{.Data.WebhookPath}}</code>, and paste the app's secret token in the form below. Subscribe to these events:</p>
+{{define "setup.webhook"}}<p class="note">In the Zoom app, set the event notification endpoint URL to your Togavsu web address followed by <code>{{.Data.WebhookPath}}</code>, and paste the app's secret token under Credentials. Subscribe to these events:</p>
 <ul>
 {{range .Data.WebhookEvents}}<li><code>{{.}}</code></li>{{end}}
 </ul>
@@ -50,11 +52,9 @@
 <ul>
 {{range .Data.EventScopes}}<li><code>{{.}}</code></li>{{end}}
 </ul>
-</section>
+{{end}}
 
-<section>
-<h2>Texting</h2>
-<p class="note">Texting uses the same Zoom app. Add these SMS scopes beside the call scopes above:</p>
+{{define "setup.texting"}}<p class="note">Texting uses the same Zoom app. Add these SMS scopes beside the ones under Server-to-Server OAuth scopes:</p>
 <ul>
 {{range .Data.SMSScopes}}<li><code>{{.}}</code></li>{{end}}
 </ul>
@@ -67,11 +67,9 @@
 {{range .Data.SMSEventScopes}}<li><code>{{.}}</code></li>{{end}}
 </ul>
 <p class="note">Zoom only texts from numbers with SMS turned on. Zoom also needs business texting (10DLC) registration in your Zoom admin before it sends texts from a number.</p>
-</section>
+{{end}}
 
-<section>
-<h2>Credentials</h2>
-<form method="post" action="{{prefix}}/api/settings">
+{{define "setup.credentials"}}<form method="post" action="{{prefix}}/api/settings">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="context" value="{{.Context}}">
 <input type="hidden" name="_return" value="/setup">
@@ -89,8 +87,7 @@
 <p class="note">Texts and their phone numbers are deleted from this module's inbox after this many days. The texting module keeps copies of texts it received. The default is 30.</p>
 <button type="submit">Save settings</button>
 </form>
-</section>
-</main>
-</body>
-</html>
 {{end}}
+
+{{define "screen"}}{{with .Layout}}{{.Bar}}<div class="matter-grid{{if not .Side}} one{{end}}"><div class="matter-main">{{range .Main}}{{template "panel" .}}{{end}}</div>{{if .Side}}<div class="matter-side">{{range .Side}}{{template "panel" .}}{{end}}</div>{{end}}</div>{{.Hidden}}{{end}}{{end}}
+{{define "panel"}}<section class="card panel" id="panel-{{.ID}}" data-panel="{{.ID}}"><div class="panel-head"><h2>{{.Title}}</h2>{{.Buttons}}</div>{{.Body}}</section>{{end}}
