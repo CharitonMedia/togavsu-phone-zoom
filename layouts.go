@@ -76,7 +76,6 @@ func (s *Server) arrange(r *http.Request, v viewer, page string, data pageData, 
 	ok := err == nil
 	if ok {
 		view.Back = withoutParams(view.Back, drop...)
-		view.CSRF = r.Header.Get(modulekit.FrameSessionCSRFHeader)
 		out.Bar, out.Hidden = view.Bar(), view.HiddenPanels("")
 		main, side = view.Column("", false), view.Column("", true)
 	} else {
