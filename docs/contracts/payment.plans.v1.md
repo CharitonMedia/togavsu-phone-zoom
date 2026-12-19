@@ -64,7 +64,7 @@ signs a forwarded call (see [the README](README.md)), with that provider's webho
   (`SignCoreWebhookHeaders`), never a module-supplied identity.
 - `X-Togavsu-Contract: payment.plans.v1`, `X-Togavsu-Contract-Operation` set to the operation name, and
   `X-Togavsu-Contract-Consumer: core`.
-- No `X-Togavsu-Context-Token`. Before it calls, the core checks the staff user's role and matter walls, or the
+- No `X-Togavsu-Context-Token`. Before it calls, the core checks the staff user's role, or the
   client's own portal session, or, for an autopay charge it schedules on its own, the client's stored autopay
   authorization (see schedule_invoice), so the provider gets no viewer.
 
