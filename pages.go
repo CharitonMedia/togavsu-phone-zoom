@@ -17,6 +17,8 @@ type pageData struct {
 	Viewer  viewer
 	Data    any
 	Message string
+	// Layout is the screen's panels in the viewer's order.
+	Layout *screenLayout
 }
 
 type route struct {
@@ -83,10 +85,12 @@ func (s *Server) setupPage(w http.ResponseWriter, r *http.Request, v viewer) {
 		s.fail(w, r, err)
 		return
 	}
-	s.render(w, http.StatusOK, "setup", pageData{
+	d := pageData{
 		Title: "Zoom setup", Context: v.Token, Viewer: v, Data: data, Message: r.URL.Query().Get("message"),
 		CSRF: r.Header.Get(modulekit.FrameSessionCSRFHeader),
-	})
+	}
+	d.Layout = s.arrange(r, v, "setup", d, "message")
+	s.render(w, http.StatusOK, "setup", d)
 }
 
 func (s *Server) setupData(r *http.Request, v viewer) (map[string]any, error) {

@@ -2,7 +2,7 @@
 # and Zoom Phone texting to the texting module (docs/SPEC.md §9, batch 3).
 id: phone-zoom
 name: Zoom
-version: "1.2.0"
+version: "1.2.1"
 author: Chariton Media
 homepage: https://github.com/CharitonMedia/togavsu-phone-zoom
 license: Same as Togavsu
@@ -86,6 +86,18 @@ sidebar:
     section: communications
     icon: message
     order: 320
+layout_pages:
+  - id: setup
+    title: Zoom setup
+    panels:
+      - id: scopes
+        title: Server-to-Server OAuth scopes
+      - id: webhook
+        title: Inbound webhook
+      - id: texting
+        title: Texting
+      - id: credentials
+        title: Credentials
 help:
   heading: Zoom
   pages:
@@ -95,6 +107,8 @@ help:
       covers: [/modules/phone-zoom/tabs/setup]
       body: |
         Connects Zoom Phone and Zoom Meetings to the phone module through phone.provider.v1 and meetings.provider.v1.
+
+        Each person can arrange the **Zoom setup** tab with **Customize**: move, hide or show panels, and save setups.
 
         **Where it is:** sidebar, Communications, **Zoom**. The setup tab lists the required scopes and inbound webhook guidance. Enter the Server-to-Server OAuth account id, client id and secret, webhook secret token, and retry intervals in the setup form. Only administrators can save these settings; secret fields stay blank and blank submissions preserve existing secrets.
 

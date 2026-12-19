@@ -643,11 +643,12 @@ func TestSetupListsSMSScopesAndSavesTextInterval(t *testing.T) {
 		t.Fatal("setup doesn't mention business texting registration")
 	}
 	form := url.Values{}
-	action := regexp.MustCompile(`<form method="post" action="([^"]+)"`).FindStringSubmatch(page.Body)
-	if len(action) != 2 {
-		t.Fatal("setup has no form")
+	// The settings form, not the setup bar's layout forms above it.
+	action := regexp.MustCompile(`(?s)<form method="post" action="([^"]+/api/settings)">(.*?)</form>`).FindStringSubmatch(page.Body)
+	if len(action) != 3 {
+		t.Fatal("setup has no settings form")
 	}
-	for _, input := range regexp.MustCompile(`<input([^>]*)>`).FindAllStringSubmatch(page.Body, -1) {
+	for _, input := range regexp.MustCompile(`<input([^>]*)>`).FindAllStringSubmatch(action[2], -1) {
 		name := regexp.MustCompile(`name="([^"]*)"`).FindStringSubmatch(input[1])
 		if len(name) != 2 {
 			continue
