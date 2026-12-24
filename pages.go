@@ -44,7 +44,6 @@ func (s *Server) routes() []route {
 		{Method: "GET", Path: "/setup", Summary: "Zoom setup tab", Admin: true, Page: true, h: s.setupPage},
 		{Method: "GET", Path: "/api/setup", OperationID: "getSetup", Summary: "Setup state: scopes, webhook URL hint, settings (secrets masked)", Admin: true, h: s.setupAPI},
 		{Method: "POST", Path: "/api/settings", OperationID: "saveSettings", Summary: "Save Zoom credentials, the inbox, text and transcript intervals, and the days texts stay in the inbox", Admin: true, Body: settingsSchema, h: s.saveSettings},
-		{Method: "GET", Path: "/api/softphone", OperationID: "getSoftphone", Summary: "Softphone descriptor (embed URL, origin, messages)", h: s.softphoneAPI},
 		{Method: "GET", Path: "/api/scopes", OperationID: "listScopes", Summary: "Required Zoom S2S admin scopes, call and SMS", Admin: true, h: s.scopesAPI},
 	}
 	for i := range rs {

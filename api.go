@@ -22,10 +22,6 @@ func (s *Server) scopesAPI(w http.ResponseWriter, _ *http.Request, _ viewer) {
 		"sms_scopes": zoom.SMSScopes, "sms_event_scopes": zoom.SMSEventScopes, "sms_webhook_events": zoom.SMSWebhookEvents})
 }
 
-func (s *Server) softphoneAPI(w http.ResponseWriter, _ *http.Request, _ viewer) {
-	writeJSON(w, http.StatusOK, s.softphoneDescriptor())
-}
-
 type settingsInput struct {
 	ZoomAccountID          string `json:"zoom_account_id"`
 	ZoomClientID           string `json:"zoom_client_id"`

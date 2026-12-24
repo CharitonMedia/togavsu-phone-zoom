@@ -14,8 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/CharitonMedia/togavsu-phone-zoom/internal/zoom"
 )
 
 // ID is the module id from the manifest.
@@ -71,8 +69,6 @@ type Config struct {
 	// share link names the firm's public domain, but the module reads its path
 	// from the core's own address and never contacts another host.
 	ShareOrigin string
-	// SoftphoneEmbedURL overrides the Smart Embed descriptor in local tests.
-	SoftphoneEmbedURL string
 
 	// ContractCallMaxBytes overrides the core runtime limit reader for isolated tests.
 	// By default it reads modules.contract_call_max_bytes using this module’s bearer.
@@ -113,16 +109,6 @@ func New(c Config) *Server {
 }
 
 func (s *Server) now() time.Time { return s.c.Now() }
-
-// softphoneDescriptor returns the Soft Embed descriptor, with Config overrides.
-func (s *Server) softphoneDescriptor() zoom.SoftphoneDescriptor {
-	d := zoom.Descriptor()
-	if s.c.SoftphoneEmbedURL != "" {
-		d.EmbedURL = s.c.SoftphoneEmbedURL
-	}
-	d.AllowedOrigin = zoom.Origin(d.EmbedURL)
-	return d
-}
 
 // Handler serves every page, JSON endpoint, contract operation and webhook.
 func (s *Server) Handler() http.Handler {

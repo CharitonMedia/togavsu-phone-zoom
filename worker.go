@@ -57,7 +57,20 @@ func (s *Server) RunWorker(ctx context.Context) {
 	// which runs on inbox_retry_seconds as before. Between full passes the text
 	// processor works only SMS rows, every sms_process_seconds (PRD 9.2).
 	untilFull := time.Duration(zero)
+	resent := false
 	for ctx.Err() == nil {
+		// Before any row is worked: once per install, send the lost events again.
+		if !resent && s.c.DB != nil {
+			n, resendErr := s.ResendLostEvents(ctx)
+			if resendErr != nil {
+				s.c.Log.Printf("phone-zoom: resend of earlier events: %v", resendErr)
+			} else {
+				resent = true
+				if n > zero {
+					s.c.Log.Printf("phone-zoom: sending %d earlier call and meeting deliveries again, once", n)
+				}
+			}
+		}
 		settings, err := s.loadSettingsMap(ctx)
 		if err == nil {
 			var nextInterval, nextSMS time.Duration
@@ -128,6 +141,56 @@ func (s *Server) RunWorker(ctx context.Context) {
 		}
 		untilFull -= wait
 	}
+}
+
+// resendLostEventsWork names ResendLostEvents in one_time_work.
+const resendLostEventsWork = "resend_lost_events"
+
+// ResendLostEvents makes every call and meeting delivery the module already sent
+// due again, once per install, and returns how many. The phone module refused
+// those events while it misread the contract event; the core had accepted them,
+// so they were marked processed and nothing would send them again. A new row id
+// gives each event a new event id, which the core needs: it drops an id it has
+// already queued. Texts are left out: they go to the texting module, which read
+// them correctly. The phone module matches calls and meetings by Zoom's own ids,
+// so one it already has is updated, not doubled. The job and its record commit
+// together, so a second call, or a second worker, changes nothing.
+func (s *Server) ResendLostEvents(ctx context.Context) (int, error) {
+	if s.c.DB == nil {
+		return zero, fmt.Errorf("module database unavailable")
+	}
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return zero, err
+	}
+	defer tx.Rollback()
+	claim, err := tx.ExecContext(ctx, `INSERT INTO one_time_work(name,done_at) VALUES($1,$2) ON CONFLICT(name) DO NOTHING`, resendLostEventsWork, s.now())
+	if err != nil {
+		return zero, err
+	}
+	claimed, err := claim.RowsAffected()
+	if err != nil {
+		return zero, err
+	}
+	if claimed == int64(zero) {
+		return zero, nil
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE webhook_inbox
+SET id = gen_random_uuid(), status = 'received', status_detail = '',
+    delivered_count = 0, retry_count = 0, processed_at = NULL, next_attempt_at = $1
+WHERE signature_ok AND status = 'processed'
+  AND NOT starts_with(event_name, 'phone.sms_')`, s.now())
+	if err != nil {
+		return zero, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return zero, err
+	}
+	if err := tx.Commit(); err != nil {
+		return zero, err
+	}
+	return int(n), nil
 }
 
 // PurgeSMSInbox deletes text rows older than sms_inbox_days, as the full pass does.

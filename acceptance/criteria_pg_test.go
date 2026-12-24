@@ -3,7 +3,6 @@ package acceptance
 import (
 	"encoding/json"
 	"net/http"
-	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -324,31 +323,62 @@ func TestMODZOM04RecordingTranscriptRefused(t *testing.T) {
 	assertTranscript(t, r.Body, false, "pending")
 }
 
-// MOD-ZOM-05: softphone descriptor pins Zoom's origin; other origins are rejected.
-func TestMODZOM05SoftphoneOrigin(t *testing.T) {
+// MOD-ZOM-05: place call returns an address that opens the Zoom app with the number;
+// an invalid number is refused, and the softphone operation answers unsupported.
+func TestMODZOM05PlaceCallOpensZoomApp(t *testing.T) {
 	k := installed(t)
 	k.needs("CORE-31")
+	// With the worker stopped, any request the fake Zoom server receives from here
+	// on was made by the operations under test.
+	k.stopWorker()
+	before := len(k.fake.Requests())
 
-	r := k.want(k.callContract("phone.provider.v1", "softphone", map[string]any{}), http.StatusOK)
+	r := k.want(k.callContract("phone.provider.v1", "place_call", map[string]any{"provider_user_id": "zu_jordan_testwell", "to_e164": "+15555550100"}), http.StatusOK)
 	var env struct {
 		OK     bool `json:"ok"`
 		Result struct {
-			AllowedOrigin string `json:"allowed_origin"`
-			EmbedURL      string `json:"embed_url"`
+			Accepted *bool  `json:"accepted"`
+			OpenURL  string `json:"open_url"`
 		} `json:"result"`
 	}
 	k.decode(r, &env)
-	if !env.OK {
-		t.Fatalf("softphone not ok: %s", r.Body)
+	if !env.OK || env.Result.Accepted == nil || *env.Result.Accepted {
+		t.Fatalf("place_call must answer ok with accepted false, because Zoom hasn't placed the call: %s", r.Body)
 	}
-	if env.Result.AllowedOrigin != "https://applications.zoom.us" {
-		t.Fatalf("allowed_origin=%q", env.Result.AllowedOrigin)
-	}
-	u, err := url.Parse(env.Result.EmbedURL)
-	if err != nil || env.Result.AllowedOrigin != u.Scheme+"://"+u.Host {
-		t.Fatal("descriptor origin differs from embed URL")
+	if env.Result.OpenURL != "zoomphonecall://+15555550100" {
+		t.Fatalf("open_url=%q, want exactly zoomphonecall://+15555550100", env.Result.OpenURL)
 	}
 
+	for name, number := range map[string]any{
+		"no plus sign":   "15555550100",
+		"letters":        "+1555555O1OO",
+		"added query":    "+15555550100?x=1",
+		"added path":     "+15555550100/extra",
+		"added fragment": "+15555550100#x",
+		"spaces":         " +15555550100",
+		"empty":          "",
+		"not a string":   15555550100,
+		"too short":      "+15555",
+		"leading zero":   "+05555550100",
+	} {
+		r := k.want(k.callContract("phone.provider.v1", "place_call", map[string]any{"provider_user_id": "zu_jordan_testwell", "to_e164": number}), http.StatusOK)
+		if !strings.Contains(r.Body, `"invalid_input"`) || strings.Contains(r.Body, "open_url") || strings.Contains(r.Body, "zoomphonecall") {
+			t.Fatalf("%s: want invalid_input and no address; got %s", name, r.Body)
+		}
+	}
+	r = k.want(k.callContract("phone.provider.v1", "place_call", map[string]any{"provider_user_id": "zu_jordan_testwell"}), http.StatusOK)
+	if !strings.Contains(r.Body, `"invalid_input"`) {
+		t.Fatalf("a missing number must be invalid_input; got %s", r.Body)
+	}
+
+	r = k.want(k.callContract("phone.provider.v1", "softphone", map[string]any{}), http.StatusOK)
+	if !strings.Contains(r.Body, `"ok":false`) || !strings.Contains(r.Body, `"unsupported"`) || !strings.Contains(r.Body, "Zoom calls open in the Zoom app.") || strings.Contains(r.Body, "embed_url") {
+		t.Fatalf("softphone must answer unsupported in plain words; got %s", r.Body)
+	}
+
+	if after := k.fake.Requests(); len(after) != before {
+		t.Fatalf("place_call or softphone made a Zoom request: %v", after[before:])
+	}
 }
 
 // MOD-ZOM-06: create_meeting_link returns join_url and provider_meeting_id from the fake.

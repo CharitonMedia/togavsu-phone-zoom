@@ -141,14 +141,14 @@ func TestContractCallsCheckSenderAndHeaders(t *testing.T) {
 			}
 		})
 	}
-	// The softphone descriptor needs no Zoom call or database, so a correct call
-	// proves the checks pass a real broker call through.
-	body := []byte(`{"request_id":"` + uuid.NewString() + `","input":{}}`)
-	r := httptest.NewRequest(http.MethodPost, "/contracts/phone/softphone", strings.NewReader(string(body)))
-	r.Header = signedContractHeaders(secret, now, "phone", "phone.provider.v1", "softphone", body)
+	// place_call needs no Zoom request or database, so a correct call proves the
+	// checks pass a real broker call through.
+	body := []byte(`{"request_id":"` + uuid.NewString() + `","input":{"provider_user_id":"zu_jordan_testwell","to_e164":"+15555550100"}}`)
+	r := httptest.NewRequest(http.MethodPost, "/contracts/phone/place_call", strings.NewReader(string(body)))
+	r.Header = signedContractHeaders(secret, now, "phone", "phone.provider.v1", "place_call", body)
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"ok":true`) {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"ok":true`) || !strings.Contains(w.Body.String(), `"open_url":"zoomphonecall://+15555550100"`) {
 		t.Fatalf("a correct call answered %d: %s", w.Code, w.Body.String())
 	}
 }
