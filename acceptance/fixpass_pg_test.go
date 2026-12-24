@@ -22,14 +22,15 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestPlaceCallUnsupportedAndInvalidArtifact(t *testing.T) {
+func TestPlaceCallInvalidNumberAndInvalidArtifact(t *testing.T) {
 	k := installed(t)
 	for _, tc := range []struct {
 		op    string
 		input map[string]any
 		code  string
 	}{
-		{"place_call", map[string]any{"provider_user_id": "zu_jordan_testwell", "to_e164": "+15555550100"}, "unsupported"},
+		{"place_call", map[string]any{"provider_user_id": "zu_jordan_testwell", "to_e164": "5555550100"}, "invalid_input"},
+		{"softphone", map[string]any{}, "unsupported"},
 		{"artifact", map[string]any{"ref": "https://evil.example/x"}, "invalid_input"},
 	} {
 		r := k.want(k.callContract("phone.provider.v1", tc.op, tc.input), http.StatusOK)

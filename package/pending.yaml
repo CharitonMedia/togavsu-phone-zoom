@@ -1,9 +1,6 @@
-# Remaining behavior gap at core 295a614 (see CONTRIBUTOR-GAPS.md).
-# CORE-31: phone.provider.v1's binding message enum cannot represent Smart Embed
-# init config, contact matching or AI summary messages. These remain withheld until
-# the proposed contract additions and phone consumer bridge are available.
-# This behavior gap is not a rejected manifest field or scope: pending entries
-# cannot represent it; keep its CORE id here and in the PR.
+# No behavior gap is open at core 295a614 (see CONTRIBUTOR-GAPS.md).
+# Closed: the module no longer embeds Zoom's phone, so the CORE-31 gap about its
+# messages no longer applies. Call opens the installed Zoom app.
 # Closed: CORE-36 source checking uses the pinned Matter Clock arithmetic-variable
 # convention, including durations derived from nanoseconds; TestCheckSource passes.
 # Closed by 2d: own-settings saves (CORE-20/CORE-36), runtime contract byte-limit

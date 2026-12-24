@@ -1,6 +1,6 @@
 # Togavsu Zoom
 
-This module connects to the Togavsu core and, through HTTPS_PROXY, zoom.us, api.zoom.us and *.zoom.us for API calls and downloads; the softphone opens applications.zoom.us in your browser.
+This module connects to the Togavsu core and, through HTTPS_PROXY, zoom.us, api.zoom.us and *.zoom.us for API calls and downloads. **Call** in the phone module opens the Zoom app on your computer through a `zoomphonecall://` address; the module makes no request for it.
 
 A Togavsu marketplace module (`phone-zoom`). Connects Zoom Phone and Zoom Meetings to the phone module through their provider contracts.
 
@@ -26,8 +26,10 @@ To send a text with a picture, the module reads each CORE-44 file share link its
 
 Before a carrier record is made, the module replaces every value that could open a file with `[removed]`, in place, and leaves every other byte as Zoom sent it. That covers each attachment's `download_url` and `file_url` (`payload.object.attachments[N].download_url` in phone.sms_received), anything with an address under an `attachments` or `media` key, any value that holds one of the send's share links, any value anywhere in the body that holds a core file share link (an address whose path holds `/share/f/`, as in `https://<firm host>/share/f/<token>`, which has no query string), even when the module wasn't given the send's links, as with every webhook, any failure reason (a key with error, fail or reason in its name) that holds an address, and any web address with a query string anywhere in the body except the message text, which is how a signed URL carries its signature. Each value is read decoded, so escaped forms count. The message text (`payload.object.message`) holds the words a person typed, so it follows its own rule: the whole value becomes `[removed]` only when it holds a share link; otherwise the words stay as written, even a link with a query string such as a maps link a client texts in, since that isn't a carrier media address or a share link. `payload_sha256` is the SHA-256 of the bytes as received, before anything was removed, and `redacted` lists the JSON path of each value removed, or `[]` when none was. Because of the removal, the stored bytes won't verify against Zoom's signature when anything was removed; the signature check on the original bytes, the hash and the list prove the original. The record is null, with a log line that holds no body, when the body is over 256 KiB or isn't JSON the module can read, so its media addresses can't be found. The status event for a refused send has no webhook behind it, so its record is null too.
 
-Remaining gaps are documented in [CONTRIBUTOR-GAPS.md](CONTRIBUTOR-GAPS.md) and [package/pending.yaml](package/pending.yaml):
+`place_call` answers `{"accepted": false, "open_url": "zoomphonecall://<number>"}` for a number in E.164 form and `invalid_input` for anything else. `accepted` is false because Zoom hasn't placed the call: the person finishes it in the Zoom app. `softphone` answers `unsupported`, because the core shows module pages in a sandboxed frame where Zoom's embedded phone can't sign in.
 
-- CORE-31: Smart Embed init configuration, contact matching and AI summaries need the proposed provider-contract additions and phone consumer bridge integration. The descriptor pins the origin and uses only the binding contract’s message enum. Server-side `place_call` returns unsupported; dialing uses Smart Embed.
+After an upgrade to this version the worker sends again, once, every call and meeting event the module had already sent, each with a new event id. The phone module refused those events while it misread the contract event. Texts are not sent again. The worker records the job in `one_time_work` (migration 0006) in the same transaction, so it never runs twice; a migration itself may only change the schema.
+
+No gaps remain; closed ones are listed in [CONTRIBUTOR-GAPS.md](CONTRIBUTOR-GAPS.md).
 
 License: Same as Togavsu; see LICENSE.

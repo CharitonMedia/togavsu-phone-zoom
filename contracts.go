@@ -339,21 +339,36 @@ func transcriptContentType(ct string) string {
 	return "text/vtt"
 }
 
+// Zoom has no phone that runs inside a Togavsu page: the core frames module pages
+// without their own origin, so Zoom's embedded phone can't sign in there. The
+// contract still requires an answer to softphone.
 func (s *Server) contractPhoneSoftphone(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.readContract(w, r); !ok {
+		return
+	}
+	writeJSON(w, httpOK, contractErr("unsupported", "Zoom calls open in the Zoom app."))
+}
+
+// zoomCallScheme is the address Zoom documents for another product to start a call
+// in the installed Zoom app: zoomphonecall://<number>.
+const zoomCallScheme = "zoomphonecall://"
+
+// contractPhonePlaceCall answers with the address that opens the Zoom app on the
+// number. Zoom hasn't placed the call, so accepted is false, and no Zoom API
+// request is made. The same input always gives the same answer.
+func (s *Server) contractPhonePlaceCall(w http.ResponseWriter, r *http.Request) {
 	env, _, ok := s.readContract(w, r)
 	if !ok {
 		return
 	}
-	writeJSON(w, httpOK, s.withIdempotency(r.Context(), "phone/softphone", env, func() (any, error) {
-		return s.softphoneDescriptor(), nil
-	}))
-}
-
-func (s *Server) contractPhonePlaceCall(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.readContract(w, r); !ok {
+	var in struct {
+		ToE164 string `json:"to_e164"`
+	}
+	if err := json.Unmarshal(env.Input, &in); err != nil || !e164Pattern.MatchString(in.ToE164) {
+		writeJSON(w, httpOK, contractErr("invalid_input", "to_e164 must be a phone number in E.164 form, such as +15555550100."))
 		return
 	}
-	writeJSON(w, httpOK, contractErr("unsupported", "Place calls through the Zoom Smart Embed softphone."))
+	writeJSON(w, httpOK, contractOK(map[string]any{"accepted": false, "open_url": zoomCallScheme + in.ToE164}))
 }
 
 func (s *Server) contractPhoneStaffMapping(w http.ResponseWriter, r *http.Request) {
