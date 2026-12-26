@@ -20,7 +20,7 @@ import (
 const ID = "phone-zoom"
 
 // Version is the module version from the manifest.
-const Version = "1.2.3"
+const Version = "1.2.4"
 
 // Prefix is where the core serves the module's pages.
 const Prefix = "/m/" + ID
