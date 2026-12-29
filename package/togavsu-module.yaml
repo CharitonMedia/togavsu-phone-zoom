@@ -107,29 +107,107 @@ help:
   pages:
     - id: overview
       title: Zoom Phone and Meetings
-      keywords: [zoom, phone, meeting, softphone, webhook]
+      keywords: [zoom, zoom phone, zoom meeting, phone, meeting, softphone, webhook, recording, transcript, voicemail, meeting summary, cloud recording, calls not coming in, zoom setup, admin]
       covers: [/modules/phone-zoom/tabs/setup]
       body: |
-        Connects Zoom Phone and Zoom Meetings to the phone module through phone.provider.v1 and meetings.provider.v1.
+        ### What the Zoom module does
+        This module connects the firm's Zoom Phone and Zoom Meetings to [Phone and meetings](/modules/phone/tabs/calls) and to Texting. From Zoom it brings in:
 
-        Each person can arrange the **Zoom setup** tab with **Customize**: move, hide or show panels, and save setups.
+        - Finished calls, call recordings, and voicemails with their transcripts.
+        - Meetings, cloud recordings, meeting transcripts, and Zoom's own meeting summaries.
+        - Text messages, if you link it to Texting.
 
-        **Where it is:** sidebar, Communications, **Zoom**. The setup tab lists the required scopes and inbound webhook guidance. Enter the Server-to-Server OAuth account id, client id and secret, webhook secret token, and retry intervals in the setup form. Only administrators can save these settings; secret fields stay blank and blank submissions preserve existing secrets.
+        It also makes Zoom meeting links and lists your Zoom users for Phone. Day to day you'll use the Calls page and each matter's Calls and meetings tab. The [Zoom setup](/modules/phone-zoom/tabs/setup) tab is only for connecting Zoom.
 
-        In the Zoom app, set the event notification endpoint to your Togavsu web address followed by `/hooks/phone-zoom/zoom`, and subscribe to the events and event scopes the setup tab lists. Every screen action is also a JSON endpoint under `/m/phone-zoom/api/`, described at `/m/phone-zoom/api/openapi.json`. GET `/m/phone-zoom/api/setup` shows masked settings; GET `/m/phone-zoom/api/scopes` lists scopes. POST `/m/phone-zoom/api/settings` saves settings through the core's module settings endpoint with the admin viewer context. Form saves return to setup; failures render an error page. Retry settings inbox_retry_seconds (default 30) and transcript_retry_seconds (default 60), and the text processing interval sms_process_seconds (default 15), are positive whole seconds.
+        ### Who can open Zoom setup
+        Zoom is under Communications in the sidebar, and it opens the Zoom setup tab. Only admins can open it. Everyone else sees "This page isn't available to you."
 
-        - **Days to keep texts in the Zoom inbox** (default 30): cleanup deletes the module's text records (received texts, send status updates and refused sends), their phone numbers and any attachment links still kept with them once they are older than this many days, counted from when the module received or recorded them. The texting module keeps copies of texts it received.
+        The tab has four panels: **Server-to-Server OAuth scopes**, **Inbound webhook**, **Texting**, and **Credentials**. The first three list what to turn on in Zoom, and the last one is where you type Zoom's ids and secrets. An admin can move or hide the panels with **Customize**.
+
+        ### Zoom calls or meetings aren't showing up in Togavsu
+        1. Check your own screen first. A call with a known matter goes to the matter's Calls and meetings tab, not the Calls page.
+        2. An admin checks on [Administrative > Modules and marketplace](/admin?tab=modules) that Zoom is on and linked to Phone.
+        3. In the Zoom app, the event notification address has to be your Togavsu web address followed by `/hooks/phone-zoom/zoom`, with every event from the **Inbound webhook** panel subscribed.
+        4. The **Zoom webhook secret token** on the Zoom setup tab has to match the one in Zoom. Togavsu refuses events it can't check.
+
+        For calls missed in the meantime, an admin can use **Backfill** on the Phone admin tab.
+
+        ### A Zoom recording or transcript is still pending
+        Zoom makes recordings and transcripts after the call, so give it time. The module keeps asking.
+
+        A recording or voicemail that someone deleted in Zoom can't be fetched. The call is still in Togavsu, and its audio stays pending. If transcripts never arrive, check in Zoom that transcripts are turned on, and check that every scope on the [Zoom setup](/modules/phone-zoom/tabs/setup) tab is granted. When Zoom makes no transcript, Doc Tender can make one from the filed recording, if the firm uses it for that.
+    - id: connect
+      title: Connect Zoom
+      keywords: [connect zoom, zoom account id, client id, client secret, webhook secret token, server-to-server oauth, scopes, zoom app, event subscription, credentials, zoom marketplace, save settings, must be a positive whole number, change zoom account]
+      covers: [/modules/phone-zoom/tabs/setup]
+      body: |
+        ### Connect the firm's Zoom account
+        You need to be a Togavsu admin and able to make apps in the firm's Zoom account.
+
+        1. In Zoom, make a Server-to-Server OAuth app.
+        2. Add every scope listed under **Server-to-Server OAuth scopes** on the [Zoom setup](/modules/phone-zoom/tabs/setup) tab.
+        3. In the app, set the event notification endpoint to your Togavsu web address followed by `/hooks/phone-zoom/zoom`.
+        4. Subscribe to the events under **Inbound webhook**, and add the read scopes listed with them.
+        5. Under **Credentials**, enter **Zoom account id**, **Zoom client id**, **Zoom client secret**, and **Zoom webhook secret token**. Click **Save settings**.
+        6. Link Zoom to Phone, then map your staff.
+
+        ### Link Zoom to Phone and map your staff
+        Saving the Zoom credentials isn't enough. Phone uses Zoom only after an admin links the two.
+
+        1. On [Administrative > Modules and marketplace](/admin?tab=modules), find Module service contracts and click **Link** on the rows that join Phone and Zoom. Calls and meetings have a row each. Texting has its own.
+        2. On the [Phone admin](/modules/phone/tabs/admin) tab, use Staff mapping to connect each person to their Zoom user. The provider to type is phone-zoom.
+        3. Place a short test call and look for it on the Calls page.
+
+        ### Change or replace a Zoom secret
+        On the [Zoom setup](/modules/phone-zoom/tabs/setup) tab, type the new value under **Credentials** and click **Save settings**. The secret boxes always look empty, because Togavsu never shows a saved secret. The tab says "A client secret is saved" when there is one.
+
+        A box you leave blank keeps its saved value, so you can change one and leave the rest alone. You can't clear a value by emptying its box.
+
+        If you replace the secret in Zoom, change it here right away. Until you do, calls, meetings, and texts from Zoom stop.
+
+        ### Zoom setup won't save
+        A page that says "That didn't work" gives the reason. Click **Go back** to return to the form.
+
+        - "must be a positive whole number": one of the number boxes, such as **Text processing interval in seconds**, holds zero, a minus sign, a decimal, or letters.
+        - "no settings to save": every box was blank.
+        - "Zoom can't reach the core right now": wait a minute and save again.
+
+        Saving doesn't test the ids and secrets with Zoom. Place a test call to find out whether they work.
+
+        ### The number settings on Zoom setup
+        The [Zoom setup](/modules/phone-zoom/tabs/setup) tab has four number settings under **Credentials**. Most firms never change them.
+
+        - **Inbox retry interval in seconds** (30): how often the module tries again to hand over calls and meetings.
+        - **Voicemail transcript retry interval in seconds** (60): how often it asks Zoom for a transcript that wasn't ready.
+        - **Text processing interval in seconds** (15): how often new texts go to Texting.
+        - **Days to keep texts in the Zoom inbox** (30): after this long, texts, phone numbers, and leftover attachment links are deleted from this module. Texting keeps its own copies of the texts it received.
     - id: softphone
       title: Softphone
-      keywords: [softphone, call, dial, zoom app]
+      keywords: [softphone, call, dial, zoom app, call button, zoom won't open, click to call, android, browser permission, place a call, zoom link]
       covers: [/modules/phone-zoom/tabs/setup]
       body: |
-        Zoom has no phone inside Togavsu. **Call**, on a matter or a contact in the phone module, shows a link that opens the Zoom app on your computer with the number filled in. You place the call there, and it appears in Togavsu when Zoom reports it.
+        ### Call someone with Zoom
+        Zoom has no phone inside Togavsu. You start the call in Togavsu and talk in the Zoom app.
 
-        - Each person needs the Zoom app installed, signed in, and set as the app that opens Zoom calls. The browser may ask permission the first time.
-        - Zoom doesn't support this link on Android.
-        - A recording or voicemail that Zoom has since deleted can't be fetched. The call is still recorded, and its audio shows as pending.
-        - When this version is installed, the module sends again, once, every call and meeting still in its inbox, so older calls can appear in triage together.
+        1. On a contact, click **Call** beside the number, or use Click to call on a matter.
+        2. Pick the matter if you're asked, and click the call button.
+        3. Click the link that says "Open your phone app to call". The Zoom app opens with the number filled in.
+        4. Place the call there.
+
+        The call appears in Togavsu when Zoom reports it, after you hang up.
+
+        ### The Zoom app doesn't open when you click the call link
+        - Install the Zoom app on your computer and sign in with your firm account.
+        - Make Zoom the app that opens Zoom calls. Your browser may ask for permission the first time. Allow it.
+        - If you once told the browser to block it, open the browser's site settings for Togavsu and allow it there.
+        - Zoom doesn't support this link on Android. Use a computer, or dial from the Zoom app on your phone.
+
+        Calls you dial by hand in Zoom still come into Togavsu and are matched by the number.
+
+        ### Older Zoom calls appeared in triage after an update
+        When this version is installed, the module sends again, once, every call and meeting still in its inbox. Older calls can then appear in triage together. It doesn't mean anyone called again.
+
+        Work through them on the [Calls](/modules/phone/tabs/calls) page. Assign the ones that belong to clients, and click Dismiss or Mark handled on the rest.
     - id: agents
       title: Agent endpoints
       keywords: [api, agent, openapi]
@@ -151,16 +229,35 @@ help:
         Send an `Idempotency-Key` header on a change to make a retry safe: the core applies a change with the same key once.
     - id: texting
       title: Zoom texting
-      keywords: [zoom, sms, text, texting, mms, 10dlc]
+      keywords: [zoom, sms, text, texting, mms, 10dlc, zoom texts, can't text, business texting registration, text attachment, 20 mb, text failed, numbers missing, picture message]
       covers: [/modules/phone-zoom/tabs/setup]
       body: |
-        Zoom Phone texting for the texting module, through sms.provider.v1 on the same Zoom app you set up for calls. Install the texting module and link it to Zoom on the Modules tab.
+        ### Turn on texting through Zoom
+        Texts go through the same Zoom app the firm uses for calls. An admin does this:
 
-        **Numbers:** texting can send from each Zoom Phone number that has SMS turned on and is assigned to a user, a call queue or a shared line group. A user's number sends as that user; a call queue or shared line number is shared.
+        1. In Zoom, finish business texting (10DLC) registration, and turn on SMS for each number you'll text from.
+        2. In the Zoom app, add the SMS scopes and events listed under **Texting** on the [Zoom setup](/modules/phone-zoom/tabs/setup) tab. They use the same event notification address as calls.
+        3. On [Administrative > Modules and marketplace](/admin?tab=modules), link Texting to Zoom under Module service contracts.
+        4. On the Texting admin tab, read the numbers from Zoom, pick Zoom as the provider, and turn texting on.
 
-        **Setup:** the setup tab lists the SMS scopes beside the call scopes and the SMS events to subscribe (phone.sms_received, phone.sms_sent and phone.sms_sent_failed) on the same event notification endpoint. Texts arrive there, pass the same signature check and wait in the same inbox. A text event with a bad signature is refused and not stored. Each full inbox pass also handles texts, and between those passes the text processor checks for texts every sms_process_seconds (default 15). Cleanup deletes text records and their numbers once they are older than sms_inbox_days (default 30), counted from when the module received or recorded them; the texting module keeps copies of texts it received. An attachment link is deleted once the texting module confirms it saved the attachment, and any link left goes with its text.
+        ### Which Zoom numbers can send texts
+        Texting can send from a Zoom Phone number that has SMS turned on and is assigned to a user, a call queue, or a shared line group. A user's number sends as that user. A call queue or shared line number is shared by the firm.
 
-        **Registration:** Zoom needs business texting (10DLC) registration in your Zoom admin. If Zoom refuses a text for that reason, texting gets a failed status with Zoom's error and the text isn't sent again.
+        If a number is missing on the Texting admin tab, check those two things in Zoom, then read the numbers again. A number that's assigned to nobody in Zoom can't text.
+
+        ### Why Zoom refused a text
+        - "Zoom can't text from this number": turn on texting for the number in Zoom, and make sure it's assigned.
+        - "Zoom takes files up to 20 MB in a text": send a smaller file, or share it through the client portal.
+        - "Zoom refused the app's sign-in for texting": an admin checks the scopes under **Texting** on the [Zoom setup](/modules/phone-zoom/tabs/setup) tab.
+        - "Zoom is unavailable": wait a few minutes and send again. If the message says so, attach your file again too.
+        - "The attached file's link has expired": attach the file again and send.
+
+        If Zoom refuses because the number isn't registered for business texting, the text isn't sent again by itself. Finish the registration in Zoom, then send it again.
+
+        ### How long the Zoom module keeps texts
+        The Zoom module holds a working copy of each text until it's handed to Texting. It deletes its own copies, with their phone numbers, after the days set in **Days to keep texts in the Zoom inbox** on the [Zoom setup](/modules/phone-zoom/tabs/setup) tab, 30 to start. The link to an attachment is deleted sooner, once Texting confirms it saved the file.
+
+        This doesn't touch the texts you see in Texting or the ones filed on matters. Deleting here never deletes a client's conversation.
 settings:
   - key: zoom_account_id
     label: Zoom account id
